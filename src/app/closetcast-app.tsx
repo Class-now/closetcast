@@ -1,0 +1,485 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { OCCASIONS, pickOutfits, type OccasionId, type OutfitPick, type Weather } from "@/lib/stylist";
+import {
+  DEMO_PERSON,
+  DEMO_WARDROBE,
+  imageSrc,
+  type ColorFamily,
+  type Formality,
+  type Garment,
+  type GarmentSlot,
+  type ImageRef,
+  type Warmth,
+} from "@/lib/wardrobe";
+
+interface Step {
+  id: string;
+  slot: GarmentSlot;
+  status: "succeeded" | "failed";
+  imageUrl?: string;
+  message?: string;
+  latencyMs: number;
+  cached: boolean;
+  aiContentLabel: string;
+}
+
+interface RenderState {
+  status: "idle" | "running" | "done" | "error";
+  steps?: Step[];
+  totalMs?: number;
+  error?: string;
+  provider?: string;
+}
+
+const STORE_KEY = "closetcast:v1";
+
+interface Stored {
+  garments: Garment[]; // the user's own items
+  worn: Record<string, number>; // times worn, by garment id (demo items too)
+  person?: ImageRef;
+  useDemoCloset: boolean;
+}
+
+function loadStored(): Stored {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw) return { useDemoCloset: true, worn: {}, garments: [], ...JSON.parse(raw) };
+  } catch {}
+  return { garments: [], worn: {}, useDemoCloset: true };
+}
+
+// Shrink a photo to at most 1600 px on the long side as JPEG, matching the
+// Clothsy AI upload guidance (JPEG/PNG, up to 4 MB, about 1600 px).
+async function fileToDataUrl(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const ctx = canvas.getContext("2d")!;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.88);
+}
+
+const outfitKey = (p: OutfitPick) => `${p.top.id}+${p.bottom.id}`;
+
+export default function ClosetCastApp() {
+  const [stored, setStored] = useState<Stored | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [occasion, setOccasion] = useState<OccasionId>("interview");
+  const [weather, setWeather] = useState<Weather>("mild");
+  const [renders, setRenders] = useState<Record<string, RenderState>>({});
+  const [credits, setCredits] = useState<{ provider: string; credits: number | null } | null>(null);
+  const [adding, setAdding] = useState(false);
+
+  useEffect(() => {
+    // Read the saved closet once on the client (localStorage is browser-only).
+    setStored(loadStored());
+    fetch("/api/account")
+      .then((r) => r.json())
+      .then(setCredits)
+      .catch(() => setCredits(null));
+  }, []);
+
+  const save = useCallback((next: Stored) => {
+    setStored(next);
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(next));
+    } catch {
+      alert("Your browser storage is full. Remove a photo and try again.");
+    }
+  }, []);
+
+  const wardrobe: Garment[] = useMemo(() => {
+    if (!stored) return [];
+    const all = [...(stored.useDemoCloset ? DEMO_WARDROBE : []), ...stored.garments];
+    return all.map((g) => ({ ...g, timesWorn: stored.worn[g.id] ?? 0 }));
+  }, [stored]);
+
+  const picks = useMemo(() => pickOutfits(wardrobe, occasion, weather), [wardrobe, occasion, weather]);
+  const person = stored?.person ?? DEMO_PERSON;
+
+  async function render(p: OutfitPick) {
+    const key = outfitKey(p);
+    setRenders((r) => ({ ...r, [key]: { status: "running" } }));
+    try {
+      const res = await fetch("/api/tryon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          consent,
+          person,
+          top: { image: p.top.image, title: p.top.name },
+          bottom: { image: p.bottom.image, title: p.bottom.name },
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+      const failed = (json.steps as Step[]).find((s) => s.status === "failed");
+      setRenders((r) => ({
+        ...r,
+        [key]: {
+          status: failed ? "error" : "done",
+          steps: json.steps,
+          totalMs: json.totalMs,
+          provider: json.provider,
+          error: failed?.message,
+        },
+      }));
+      fetch("/api/account")
+        .then((r) => r.json())
+        .then(setCredits)
+        .catch(() => {});
+    } catch (e) {
+      setRenders((r) => ({ ...r, [key]: { status: "error", error: (e as Error).message } }));
+    }
+  }
+
+  async function renderAll() {
+    for (const p of picks) {
+      if (renders[outfitKey(p)]?.status === "done") continue;
+      await render(p);
+    }
+  }
+
+  function markWorn(p: OutfitPick) {
+    if (!stored) return;
+    const worn = { ...stored.worn };
+    worn[p.top.id] = (worn[p.top.id] ?? 0) + 1;
+    worn[p.bottom.id] = (worn[p.bottom.id] ?? 0) + 1;
+    save({ ...stored, worn });
+  }
+
+  if (!stored) return <div className="p-10 text-zinc-500">Loading your closet…</div>;
+
+  const tops = wardrobe.filter((g) => g.slot === "top");
+  const bottoms = wardrobe.filter((g) => g.slot === "bottom");
+  const combos = tops.length * bottoms.length;
+  const anyRunning = Object.values(renders).some((r) => r.status === "running");
+
+  return (
+    <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-8">
+      <header className="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">ClosetCast</h1>
+          <p className="mt-1 max-w-xl text-zinc-600">
+            Wear what you already own. Pick an occasion, get three outfits from your own closet, and see each
+            one on you before you get dressed.
+          </p>
+        </div>
+        <div className="rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-600">
+          Try-on engine: <b>{credits?.provider === "clothsy" ? "Clothsy AI" : "offline mock"}</b>
+          {credits?.credits != null && <> · {credits.credits} credits left</>}
+        </div>
+      </header>
+
+      {/* 1. You */}
+      <section className="mb-8 grid gap-6 rounded-2xl border border-zinc-200 p-5 sm:grid-cols-[160px_1fr]">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={imageSrc(person)} alt="Your photo" className="aspect-[3/4] w-40 rounded-xl object-cover" />
+        <div>
+          <h2 className="text-lg font-semibold">1. Your photo</h2>
+          <p className="mt-1 text-sm text-zinc-600">
+            One full-length photo of an adult, facing the camera. {stored.person ? "Using your photo." : "Using the demo model (a synthetic image)."}
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+            <label className="cursor-pointer rounded-full border border-zinc-300 px-4 py-1.5 hover:bg-zinc-50">
+              Upload my photo
+              <input
+                type="file"
+                accept="image/jpeg,image/png"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) save({ ...stored, person: { kind: "data", dataUrl: await fileToDataUrl(f) } });
+                }}
+              />
+            </label>
+            {stored.person && (
+              <button className="text-zinc-500 underline" onClick={() => save({ ...stored, person: undefined })}>
+                Use demo model
+              </button>
+            )}
+          </div>
+          <label className="mt-4 flex max-w-xl items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
+            <span>
+              The person in this photo is an adult who agreed to it being used for a virtual try-on, and I have the
+              rights to use the photo and the garment images.
+            </span>
+          </label>
+        </div>
+      </section>
+
+      {/* 2. Closet */}
+      <section className="mb-8 rounded-2xl border border-zinc-200 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold">2. Your closet</h2>
+            <p className="text-sm text-zinc-600">
+              {tops.length} tops × {bottoms.length} bottoms = {combos} possible outfits
+            </p>
+          </div>
+          <div className="flex items-center gap-4 text-sm">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={stored.useDemoCloset}
+                onChange={(e) => save({ ...stored, useDemoCloset: e.target.checked })}
+              />
+              Include demo items
+            </label>
+            <button className="rounded-full bg-zinc-900 px-4 py-1.5 text-white" onClick={() => setAdding(true)}>
+              Add a garment
+            </button>
+          </div>
+        </div>
+        {adding && (
+          <AddGarment
+            onCancel={() => setAdding(false)}
+            onAdd={(g) => {
+              save({ ...stored, garments: [...stored.garments, g] });
+              setAdding(false);
+            }}
+          />
+        )}
+        <div className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-6 lg:grid-cols-8">
+          {wardrobe.map((g) => (
+            <figure key={g.id} className="group relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={imageSrc(g.image)} alt={g.name} className="aspect-[3/4] w-full rounded-lg bg-zinc-50 object-cover" />
+              <figcaption className="mt-1 text-xs leading-tight text-zinc-600">
+                {g.name}
+                {g.timesWorn ? <span className="text-zinc-400"> · worn {g.timesWorn}×</span> : null}
+              </figcaption>
+              {!g.id.startsWith("demo-") && (
+                <button
+                  className="absolute right-1 top-1 hidden rounded bg-white/90 px-1.5 text-xs group-hover:block"
+                  onClick={() => save({ ...stored, garments: stored.garments.filter((x) => x.id !== g.id) })}
+                >
+                  Remove
+                </button>
+              )}
+            </figure>
+          ))}
+        </div>
+      </section>
+
+      {/* 3. Occasion */}
+      <section className="mb-6 rounded-2xl border border-zinc-200 p-5">
+        <h2 className="text-lg font-semibold">3. Where are you going?</h2>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {OCCASIONS.map((o) => (
+            <button
+              key={o.id}
+              onClick={() => setOccasion(o.id)}
+              className={`rounded-full border px-4 py-1.5 text-sm ${occasion === o.id ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-300 hover:bg-zinc-50"}`}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <div className="mt-3 flex gap-2 text-sm">
+          {(["hot", "mild", "cold"] as Weather[]).map((w) => (
+            <button
+              key={w}
+              onClick={() => setWeather(w)}
+              className={`rounded-full border px-3 py-1 ${weather === w ? "border-zinc-900" : "border-zinc-200 text-zinc-500"}`}
+            >
+              {w === "hot" ? "Hot" : w === "mild" ? "Mild" : "Cold"} weather
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* 4. Compare */}
+      <section>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-semibold">4. Compare three looks</h2>
+          {picks.length > 0 && (
+            <button
+              disabled={!consent || anyRunning}
+              onClick={renderAll}
+              className="rounded-full bg-zinc-900 px-5 py-2 text-sm text-white disabled:opacity-40"
+              title={consent ? "" : "Tick the consent box in step 1 first"}
+            >
+              Try on all {picks.length} ({picks.length * 2} credits max)
+            </button>
+          )}
+        </div>
+        {picks.length === 0 && (
+          <p className="rounded-xl bg-zinc-50 p-4 text-sm text-zinc-600">
+            Nothing in your closet fits this occasion yet. Add a top and a bottom that suit it.
+          </p>
+        )}
+        <div className="grid gap-5 md:grid-cols-3">
+          {picks.map((p, i) => {
+            const key = outfitKey(p);
+            const r = renders[key] ?? { status: "idle" };
+            const final = r.steps?.at(-1);
+            return (
+              <article key={key} className="flex flex-col rounded-2xl border border-zinc-200 p-4">
+                <div className="flex items-baseline justify-between">
+                  <h3 className="font-semibold">Look {i + 1}</h3>
+                  <span className="text-xs text-zinc-500">match {Math.round(p.score * 100)}%</span>
+                </div>
+                <div className="relative mt-3 aspect-[3/4] w-full overflow-hidden rounded-xl bg-zinc-100">
+                  {r.status === "done" && final?.imageUrl ? (
+                    <>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={final.imageUrl} alt={`Look ${i + 1} on you`} className="h-full w-full object-cover" />
+                      <span className="absolute left-2 top-2 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-medium text-white">
+                        AI-generated preview
+                      </span>
+                    </>
+                  ) : (
+                    <div className="grid h-full grid-cols-2 gap-1 p-2">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={imageSrc(p.top.image)} alt={p.top.name} className="h-full w-full rounded-lg bg-white object-contain" />
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={imageSrc(p.bottom.image)} alt={p.bottom.name} className="h-full w-full rounded-lg bg-white object-contain" />
+                      {r.status === "running" && (
+                        <div className="absolute inset-0 grid place-items-center bg-white/70 text-sm text-zinc-700">
+                          Dressing you: top, then bottom… (about a minute)
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <p className="mt-3 text-sm font-medium">
+                  {p.top.name} + {p.bottom.name}
+                </p>
+                <ul className="mt-1 list-disc pl-5 text-xs text-zinc-600">
+                  {p.reasons.map((x) => (
+                    <li key={x}>{x}</li>
+                  ))}
+                </ul>
+                {r.status === "done" && r.steps && (
+                  <div className="mt-3 rounded-lg bg-zinc-50 p-2 text-xs text-zinc-600">
+                    {r.steps.map((s) => (
+                      <div key={s.slot}>
+                        {s.slot === "top" ? "Top pass" : "Bottom pass"}: {(s.latencyMs / 1000).toFixed(1)} s
+                        {s.cached ? " (cached, no credit)" : ""}
+                      </div>
+                    ))}
+                    <p className="mt-1">{final?.aiContentLabel}</p>
+                    {final?.imageUrl?.startsWith("http") && (
+                      <a href={final.imageUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block underline">
+                        Open original image (keeps its AI label metadata)
+                      </a>
+                    )}
+                  </div>
+                )}
+                {r.status === "error" && <p className="mt-3 text-xs text-red-600">{r.error}</p>}
+                <div className="mt-auto flex gap-2 pt-4">
+                  <button
+                    disabled={!consent || r.status === "running"}
+                    onClick={() => render(p)}
+                    className="flex-1 rounded-full border border-zinc-900 px-3 py-1.5 text-sm disabled:opacity-40"
+                  >
+                    {r.status === "done" ? "Render again" : "Try it on"}
+                  </button>
+                  <button onClick={() => markWorn(p)} className="rounded-full border border-zinc-300 px-3 py-1.5 text-sm">
+                    I wore this
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+        {!consent && picks.length > 0 && (
+          <p className="mt-3 text-sm text-zinc-500">Tick the consent box in step 1 to render the looks on the photo.</p>
+        )}
+      </section>
+
+      <footer className="mt-12 border-t border-zinc-200 pt-4 text-xs text-zinc-500">
+        Try-on images are made with the Clothsy AI try-on API and are labelled as AI-generated, both on screen and in
+        the image file. Demo model and garments are synthetic images (Glance VTON Synthetic Pairs, CC BY 4.0;
+        OpenVTO demo assets, MIT). See <a className="underline" href="/demo/CREDITS.md">credits</a>.
+      </footer>
+    </div>
+  );
+}
+
+function AddGarment({ onAdd, onCancel }: { onAdd: (g: Garment) => void; onCancel: () => void }) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [slot, setSlot] = useState<GarmentSlot>("top");
+  const [color, setColor] = useState<ColorFamily>("neutral");
+  const [formality, setFormality] = useState<Formality>(3);
+  const [warmth, setWarmth] = useState<Warmth>(2);
+  return (
+    <div className="mt-4 grid gap-4 rounded-xl bg-zinc-50 p-4 sm:grid-cols-[120px_1fr]">
+      <label className="grid aspect-[3/4] w-28 cursor-pointer place-items-center overflow-hidden rounded-lg border border-dashed border-zinc-400 bg-white text-xs text-zinc-500">
+        {dataUrl ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={dataUrl} alt="New garment" className="h-full w-full object-cover" />
+        ) : (
+          "Photo of the garment, laid flat"
+        )}
+        <input
+          type="file"
+          accept="image/jpeg,image/png"
+          className="hidden"
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            if (f) setDataUrl(await fileToDataUrl(f));
+          }}
+        />
+      </label>
+      <div className="grid gap-2 text-sm sm:grid-cols-2">
+        <input className="rounded border px-2 py-1" placeholder="Name, e.g. White linen shirt" value={name} onChange={(e) => setName(e.target.value)} />
+        <select className="rounded border px-2 py-1" value={slot} onChange={(e) => setSlot(e.target.value as GarmentSlot)}>
+          <option value="top">Top</option>
+          <option value="bottom">Bottom</option>
+        </select>
+        <select className="rounded border px-2 py-1" value={color} onChange={(e) => setColor(e.target.value as ColorFamily)}>
+          {["neutral", "navy", "blue", "brown", "denim", "green", "red", "other"].map((c) => (
+            <option key={c} value={c}>
+              Colour: {c}
+            </option>
+          ))}
+        </select>
+        <select className="rounded border px-2 py-1" value={formality} onChange={(e) => setFormality(Number(e.target.value) as Formality)}>
+          <option value={1}>Lounge / sport</option>
+          <option value={2}>Casual</option>
+          <option value={3}>Smart casual</option>
+          <option value={4}>Business</option>
+          <option value={5}>Formal</option>
+        </select>
+        <select className="rounded border px-2 py-1" value={warmth} onChange={(e) => setWarmth(Number(e.target.value) as Warmth)}>
+          <option value={1}>Light (hot days)</option>
+          <option value={2}>Medium</option>
+          <option value={3}>Warm (cold days)</option>
+        </select>
+        <div className="flex gap-2">
+          <button
+            disabled={!dataUrl || !name.trim()}
+            className="rounded-full bg-zinc-900 px-4 py-1 text-white disabled:opacity-40"
+            onClick={() =>
+              dataUrl &&
+              onAdd({
+                id: `g-${Date.now().toString(36)}`,
+                name: name.trim(),
+                slot,
+                color,
+                formality,
+                warmth,
+                image: { kind: "data", dataUrl },
+              })
+            }
+          >
+            Add
+          </button>
+          <button className="text-zinc-500 underline" onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
