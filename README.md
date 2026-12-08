@@ -16,12 +16,16 @@ You photograph the clothes already in your closet once. For an upcoming occasion
 All calls are server-side (`src/lib/tryon.ts`); the key is read only from `CLOTHSY_API_KEY`.
 
 - `POST /images` — the person photo and garment photos are uploaded once and their `img_…` ids are reused for 24 h instead of re-uploading for every pass.
-- `POST /tryons` + `GET /tryons/{id}` — asynchronous try-on with polling every 2.5 s and a 3-minute give-up, retries on `429`/`5xx` honouring `Retry-After`.
+- `POST /tryons` + `GET /tryons/{id}` — the server starts each pass and answers at once; the browser polls `GET /api/tryon/{id}` every 2.5 s with live progress and a 3-minute give-up, as the API guide recommends for storefronts. Server calls retry on `429`/`5xx`, honouring `Retry-After`.
 - **Two-pass outfit** — the top is rendered on the person, then the `resultUrl` of that pass is the `personImageUrl` of the bottom pass, so the whole outfit appears on one photo.
-- **Idempotency** — the `Idempotency-Key` is a hash of (person, garment, slot), so a retried or repeated request returns the earlier try-on instead of charging another credit. Finished results are also cached for 23 h; re-opening a look costs no credit and no wait.
+- **Idempotency** — the `Idempotency-Key` is a hash of (person photo, garment photo, slot; for the bottom pass, the id of the top pass), so a retried or repeated look returns the earlier try-on instead of charging another credit, even after a server restart. Measured on the live site: a repeated look came back in 7 s with 0 credits, a new look took 36 s + 59 s and 2 credits.
 - `title` — each garment's name is sent so the engine knows what kind of garment it is placing.
 - `GET /account` — remaining credits are shown in the header.
 - **AI content label** — every result is labelled on screen, the API's own XMP label is preserved by linking to the original file, and failures show the API's refund message.
+
+## Live demo
+
+https://closetcast.shotaro-takakura.workers.dev — new renders need the demo access code given in the submission's testing instructions (the public site shares one 100-credit key).
 
 ## Run
 
@@ -30,7 +34,9 @@ npm install
 CLOTHSY_API_KEY=... npm run build && npm start
 ```
 
-Without `CLOTHSY_API_KEY` a mock provider is used (it returns the person photo unchanged), so the UI can be developed offline.
+Without `CLOTHSY_API_KEY` a mock provider is used (it returns the person photo unchanged), so the UI can be developed offline. `CLOSETCAST_ACCESS_CODE`, if set, is required for new paid renders.
+
+Deploy to Cloudflare Workers (OpenNext): `npx opennextjs-cloudflare build && npx opennextjs-cloudflare deploy`, with `CLOTHSY_API_KEY` and `CLOSETCAST_ACCESS_CODE` set by `wrangler secret put`.
 
 ## Demo images
 

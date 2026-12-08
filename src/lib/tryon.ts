@@ -4,9 +4,14 @@
 //
 // Clothsy AI API (https://clothsyai.fabricvton.com/docs/api):
 //   Base https://api.clothsyai.fabricvton.com/api/v1
-//   POST /images (free, id valid 24 h), POST /tryons (202 + poll),
+//   POST /images (free, id valid 24 h), POST /tryons (202, then poll),
 //   GET /tryons/{id}, GET /account
 //   consent: true is required; 1 try-on = 1 credit, failures are refunded.
+//
+// The server starts a try-on and answers at once; the browser polls
+// GET /api/tryon/{id} every 2.5 s, as the API guide recommends for storefronts.
+// An outfit is two passes: the result of the top pass is the person image for
+// the bottom pass.
 
 import { createHash } from "node:crypto";
 import type { GarmentSlot } from "./wardrobe";
@@ -18,65 +23,68 @@ export interface ImageBytes {
   mime: "image/jpeg" | "image/png";
 }
 
-// The person can be a photo (bytes) or the result URL of an earlier pass.
+// The person is a photo (bytes) or the result of an earlier pass.
 export type PersonInput = { image: ImageBytes } | { url: string; fromTryOnId: string };
 
-export interface TryOnRequest {
+export interface StartRequest {
   person: PersonInput;
   garment: ImageBytes;
   garmentTitle: string;
   slot: GarmentSlot;
   consent: true;
+  // false = never start a paid try-on (public demo without the access code).
+  allowSpend: boolean;
 }
 
-export interface TryOnResult {
+export interface TryOnJob {
   id: string;
-  slot: GarmentSlot;
-  status: "succeeded" | "failed";
+  status: "pending" | "succeeded" | "failed";
   imageUrl?: string;
   message?: string;
-  latencyMs: number;
   provider: "mock" | "clothsy";
-  cached: boolean;
-  aiContentLabel: string;
+  // true when Clothsy returned an earlier try-on for the same inputs
+  // (same Idempotency-Key), so no new credit was used.
+  reused: boolean;
 }
 
 export interface TryOnProvider {
   name: "mock" | "clothsy";
-  tryOn(req: TryOnRequest): Promise<TryOnResult>;
+  start(req: StartRequest): Promise<TryOnJob>;
+  get(id: string): Promise<TryOnJob>;
 }
 
 export const AI_LABEL =
   "AI-generated virtual try-on preview. Fit, colour and drape may differ from the real garment.";
 
+export const RESULT_URL_PREFIX = "https://api.clothsyai.fabricvton.com/";
+
 const sha256 = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 
-function toDataUrl(img: ImageBytes) {
-  return `data:${img.mime};base64,${Buffer.from(img.bytes).toString("base64")}`;
-}
+const mockJobs = new Map<string, string>();
 
 export const mockProvider: TryOnProvider = {
   name: "mock",
-  async tryOn(req) {
-    const started = Date.now();
-    await new Promise((r) => setTimeout(r, 300));
-    return {
-      id: `mock_${started.toString(36)}_${req.slot}`,
-      slot: req.slot,
-      status: "succeeded",
-      // The mock returns the person photo unchanged.
-      imageUrl: "url" in req.person ? req.person.url : toDataUrl(req.person.image),
-      latencyMs: Date.now() - started,
-      provider: "mock",
-      cached: false,
-      aiContentLabel: AI_LABEL,
-    };
+  async start(req) {
+    const id = `mock_${Date.now().toString(36)}_${req.slot}`;
+    // The mock returns the person photo unchanged.
+    const url =
+      "url" in req.person
+        ? req.person.url
+        : `data:${req.person.image.mime};base64,${Buffer.from(req.person.image.bytes).toString("base64")}`;
+    mockJobs.set(id, url);
+    return { id, status: "pending", provider: "mock", reused: false };
+  },
+  async get(id) {
+    const url = mockJobs.get(id);
+    return url
+      ? { id, status: "succeeded", imageUrl: url, provider: "mock", reused: false }
+      : { id, status: "failed", message: "Unknown try-on.", provider: "mock", reused: false };
   },
 };
 
 const BASE = process.env.CLOTHSY_API_BASE ?? "https://api.clothsyai.fabricvton.com/api/v1";
 
-class ClothsyError extends Error {
+export class ClothsyError extends Error {
   constructor(
     public status: number,
     public code: string,
@@ -94,9 +102,9 @@ async function clothsyFetch(path: string, key: string, init: RequestInit = {}) {
       cache: "no-store",
     });
     // 429 / 5xx are retryable per the Errors & limits guide.
-    if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
       const retryAfter = Number(res.headers.get("retry-after")) || 2 ** attempt;
-      await new Promise((r) => setTimeout(r, Math.min(retryAfter, 10) * 1000));
+      await new Promise((r) => setTimeout(r, Math.min(retryAfter, 8) * 1000));
       continue;
     }
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -108,7 +116,7 @@ async function clothsyFetch(path: string, key: string, init: RequestInit = {}) {
   }
 }
 
-// Uploaded image ids live for 24 h; re-use them instead of re-uploading the
+// Uploaded image ids live for 24 h; reuse them instead of re-uploading the
 // same photo for every pass (uploads are free but cost a round trip).
 const uploadCache = new Map<string, { id: string; expiresAt: number }>();
 
@@ -130,44 +138,50 @@ async function uploadImage(key: string, img: ImageBytes): Promise<string> {
   return json.id;
 }
 
-// Finished results keyed by the same fingerprint as the idempotency key, so a
-// repeated request (same person, same garment) costs no credit and no wait.
-const resultCache = new Map<string, { id: string; url: string; at: number }>();
-const RESULT_TTL = 23 * 60 * 60 * 1000; // result URLs work for 24 h
+type ApiTryOn = { id: string; status: string; resultUrl?: string | null; message?: string };
+
+function toJob(t: ApiTryOn, reused: boolean): TryOnJob {
+  if (t.status === "success" && t.resultUrl)
+    return { id: t.id, status: "succeeded", imageUrl: t.resultUrl, provider: "clothsy", reused };
+  if (t.status === "failed")
+    return {
+      id: t.id,
+      status: "failed",
+      message: t.message ?? "That try-on did not finish. Your credit has been returned.",
+      provider: "clothsy",
+      reused,
+    };
+  return { id: t.id, status: "pending", provider: "clothsy", reused };
+}
+
+function friendly(e: unknown): string {
+  if (e instanceof ClothsyError) {
+    if (e.status === 402 || /CREDIT/i.test(e.code)) return "The demo has used all of its try-on credits.";
+    return `Try-on service error (${e.code}).`;
+  }
+  return "Could not reach the try-on service.";
+}
+
+// Idempotency key -> try-on id, so repeated looks are recognised as reused.
+const startedJobs = new Map<string, string>();
 
 export function createClothsyProvider(key: string): TryOnProvider {
   return {
     name: "clothsy",
-    async tryOn(req) {
-      const started = Date.now();
+    async start(req) {
+      if (!req.allowSpend)
+        return {
+          id: "",
+          status: "failed",
+          message: "Enter the demo access code (top right) to render a look.",
+          provider: "clothsy",
+          reused: false,
+        };
       const personFp =
         "url" in req.person ? `tryon:${req.person.fromTryOnId}` : `img:${sha256(req.person.image.bytes)}`;
-      const fingerprint = sha256(`${personFp}|${sha256(req.garment.bytes)}|${req.slot}`);
-      const cached = resultCache.get(fingerprint);
-      if (cached && Date.now() - cached.at < RESULT_TTL) {
-        return {
-          id: cached.id,
-          slot: req.slot,
-          status: "succeeded",
-          imageUrl: cached.url,
-          latencyMs: Date.now() - started,
-          provider: "clothsy",
-          cached: true,
-          aiContentLabel: AI_LABEL,
-        };
-      }
-
-      const fail = (message: string, id = ""): TryOnResult => ({
-        id,
-        slot: req.slot,
-        status: "failed",
-        message,
-        latencyMs: Date.now() - started,
-        provider: "clothsy",
-        cached: false,
-        aiContentLabel: AI_LABEL,
-      });
-
+      // Same person + garment + slot -> same Idempotency-Key -> Clothsy returns
+      // the earlier try-on instead of charging again.
+      const idemKey = `cc_${sha256(`${personFp}|${sha256(req.garment.bytes)}|${req.slot}`).slice(0, 64)}`;
       try {
         const body: Record<string, unknown> = {
           garmentImageId: await uploadImage(key, req.garment),
@@ -177,43 +191,25 @@ export function createClothsyProvider(key: string): TryOnProvider {
         if ("url" in req.person) body.personImageUrl = req.person.url;
         else body.personImageId = await uploadImage(key, req.person.image);
 
-        // Same inputs -> same Idempotency-Key -> Clothsy returns the earlier
-        // try-on instead of charging again (e.g. after a dropped connection).
         const created = (await clothsyFetch("/tryons", key, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "Idempotency-Key": `cc_${fingerprint.slice(0, 64)}` },
+          headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey },
           body: JSON.stringify(body),
-        })) as { id: string; status: string; resultUrl?: string | null };
-
-        let job = created;
-        const deadline = started + 3 * 60 * 1000;
-        while (job.status !== "success" && job.status !== "failed") {
-          if (Date.now() > deadline) return fail("The try-on took too long. Please try again.", job.id);
-          await new Promise((r) => setTimeout(r, 2500));
-          job = (await clothsyFetch(`/tryons/${encodeURIComponent(created.id)}`, key)) as typeof job;
-        }
-        if (job.status === "failed" || !job.resultUrl) {
-          const msg = (job as { message?: string }).message ?? "That try-on did not finish. Your credit has been returned.";
-          return fail(msg, job.id);
-        }
-        resultCache.set(fingerprint, { id: job.id, url: job.resultUrl, at: Date.now() });
-        return {
-          id: job.id,
-          slot: req.slot,
-          status: "succeeded",
-          imageUrl: job.resultUrl,
-          latencyMs: Date.now() - started,
-          provider: "clothsy",
-          cached: false,
-          aiContentLabel: AI_LABEL,
-        };
+        })) as ApiTryOn;
+        // A try-on that is already finished when it is created can only be an
+        // earlier one returned for the same Idempotency-Key.
+        const reused = startedJobs.get(idemKey) === created.id || created.status === "success";
+        startedJobs.set(idemKey, created.id);
+        return toJob(created, reused);
       } catch (e) {
-        if (e instanceof ClothsyError) {
-          if (e.code === "INSUFFICIENT_CREDITS" || e.status === 402)
-            return fail("The demo has used all of its try-on credits.");
-          return fail(`Try-on service error (${e.code}).`);
-        }
-        return fail("Could not reach the try-on service.");
+        return { id: "", status: "failed", message: friendly(e), provider: "clothsy", reused: false };
+      }
+    },
+    async get(id) {
+      try {
+        return toJob((await clothsyFetch(`/tryons/${encodeURIComponent(id)}`, key)) as ApiTryOn, false);
+      } catch (e) {
+        return { id, status: "failed", message: friendly(e), provider: "clothsy", reused: false };
       }
     },
   };
@@ -229,35 +225,14 @@ export async function getAccount(): Promise<{ credits: number; scope: string } |
   }
 }
 
+// When CLOSETCAST_ACCESS_CODE is set (public deployments), new paid try-ons
+// need that code.
+export function canSpend(code: string | null): boolean {
+  const required = process.env.CLOSETCAST_ACCESS_CODE;
+  return !required || code === required;
+}
+
 export function getProvider(): TryOnProvider {
   const key = process.env.CLOTHSY_API_KEY;
   return key ? createClothsyProvider(key) : mockProvider;
-}
-
-// Top and bottom are rendered in two passes: the result of the first pass is
-// the person image for the second, so the new top is kept while the bottom
-// changes.
-export async function tryOnOutfit(
-  provider: TryOnProvider,
-  person: ImageBytes,
-  top: { image: ImageBytes; title: string },
-  bottom: { image: ImageBytes; title: string },
-): Promise<TryOnResult[]> {
-  const first = await provider.tryOn({
-    person: { image: person },
-    garment: top.image,
-    garmentTitle: top.title,
-    slot: "top",
-    consent: true,
-  });
-  if (first.status !== "succeeded" || !first.imageUrl) return [first];
-  const second = await provider.tryOn({
-    person:
-      provider.name === "mock" ? { image: person } : { url: first.imageUrl, fromTryOnId: first.id },
-    garment: bottom.image,
-    garmentTitle: bottom.title,
-    slot: "bottom",
-    consent: true,
-  });
-  return [first, second];
 }

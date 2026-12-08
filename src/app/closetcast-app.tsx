@@ -17,23 +17,27 @@ import {
 interface Step {
   id: string;
   slot: GarmentSlot;
-  status: "succeeded" | "failed";
+  status: "pending" | "succeeded" | "failed";
   imageUrl?: string;
   message?: string;
   latencyMs: number;
-  cached: boolean;
-  aiContentLabel: string;
+  provider: "mock" | "clothsy";
+  reused: boolean;
 }
 
 interface RenderState {
   status: "idle" | "running" | "done" | "error";
+  progress?: string;
   steps?: Step[];
   totalMs?: number;
   error?: string;
-  provider?: string;
 }
 
+const AI_LABEL_TEXT =
+  "AI-generated virtual try-on preview. Fit, colour and drape may differ from the real garment.";
+
 const STORE_KEY = "closetcast:v1";
+const CODE_KEY = "closetcast:access-code";
 
 interface Stored {
   garments: Garment[]; // the user's own items
@@ -73,17 +77,29 @@ export default function ClosetCastApp() {
   const [occasion, setOccasion] = useState<OccasionId>("interview");
   const [weather, setWeather] = useState<Weather>("mild");
   const [renders, setRenders] = useState<Record<string, RenderState>>({});
-  const [credits, setCredits] = useState<{ provider: string; credits: number | null } | null>(null);
+  const [credits, setCredits] = useState<{
+    provider: string;
+    credits: number | null;
+    unlocked: boolean;
+  } | null>(null);
   const [adding, setAdding] = useState(false);
+  const [code, setCode] = useState("");
 
-  useEffect(() => {
-    // Read the saved closet once on the client (localStorage is browser-only).
-    setStored(loadStored());
-    fetch("/api/account")
+  const refreshAccount = useCallback((accessCode: string) => {
+    fetch("/api/account", { headers: { "x-access-code": accessCode } })
       .then((r) => r.json())
       .then(setCredits)
       .catch(() => setCredits(null));
   }, []);
+
+  useEffect(() => {
+    // Read the saved closet once on the client (localStorage is browser-only).
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setStored(loadStored());
+    const saved = localStorage.getItem(CODE_KEY) ?? "";
+    setCode(saved);
+    refreshAccount(saved);
+  }, [refreshAccount]);
 
   const save = useCallback((next: Stored) => {
     setStored(next);
@@ -103,39 +119,52 @@ export default function ClosetCastApp() {
   const picks = useMemo(() => pickOutfits(wardrobe, occasion, weather), [wardrobe, occasion, weather]);
   const person = stored?.person ?? DEMO_PERSON;
 
+  // One pass = start a try-on, then poll it every 2.5 s (give up after 3 min).
+  async function runPass(
+    slot: GarmentSlot,
+    personRef: ImageRef | { fromTryOnId: string; url: string },
+    g: Garment,
+    onProgress: (msg: string) => void,
+  ): Promise<Step> {
+    const started = Date.now();
+    const res = await fetch("/api/tryon", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-access-code": code },
+      body: JSON.stringify({ consent, slot, person: personRef, garment: g.image, title: g.name }),
+    });
+    let job = await res.json();
+    if (!res.ok) throw new Error(job.error ?? `HTTP ${res.status}`);
+    while (job.status === "pending") {
+      if (Date.now() - started > 180_000) throw new Error("The try-on took too long. Please try again.");
+      onProgress(`${slot === "top" ? "Top" : "Bottom"} pass: ${Math.round((Date.now() - started) / 1000)} s…`);
+      await new Promise((r) => setTimeout(r, 2500));
+      const poll = await fetch(`/api/tryon/${encodeURIComponent(job.id)}`);
+      job = await poll.json();
+    }
+    return { ...job, slot, latencyMs: Date.now() - started };
+  }
+
   async function render(p: OutfitPick) {
     const key = outfitKey(p);
-    setRenders((r) => ({ ...r, [key]: { status: "running" } }));
+    const set = (s: RenderState) => setRenders((r) => ({ ...r, [key]: s }));
+    set({ status: "running", progress: "Starting…" });
+    const started = Date.now();
+    const steps: Step[] = [];
     try {
-      const res = await fetch("/api/tryon", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          consent,
-          person,
-          top: { image: p.top.image, title: p.top.name },
-          bottom: { image: p.bottom.image, title: p.bottom.name },
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
-      const failed = (json.steps as Step[]).find((s) => s.status === "failed");
-      setRenders((r) => ({
-        ...r,
-        [key]: {
-          status: failed ? "error" : "done",
-          steps: json.steps,
-          totalMs: json.totalMs,
-          provider: json.provider,
-          error: failed?.message,
-        },
-      }));
-      fetch("/api/account")
-        .then((r) => r.json())
-        .then(setCredits)
-        .catch(() => {});
+      const onProgress = (progress: string) => set({ status: "running", progress, steps: [...steps] });
+      const top = await runPass("top", person, p.top, onProgress);
+      steps.push(top);
+      if (top.status === "succeeded" && top.imageUrl) {
+        // Chain: the dressed-in-the-new-top photo is the person for the bottom.
+        const personNext =
+          top.provider === "clothsy" ? { fromTryOnId: top.id, url: top.imageUrl } : person;
+        steps.push(await runPass("bottom", personNext, p.bottom, onProgress));
+      }
+      const failed = steps.find((s) => s.status === "failed");
+      set({ status: failed ? "error" : "done", steps, totalMs: Date.now() - started, error: failed?.message });
+      refreshAccount(code);
     } catch (e) {
-      setRenders((r) => ({ ...r, [key]: { status: "error", error: (e as Error).message } }));
+      set({ status: "error", steps, error: (e as Error).message });
     }
   }
 
@@ -174,6 +203,27 @@ export default function ClosetCastApp() {
         <div className="rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-600">
           Try-on engine: <b>{credits?.provider === "clothsy" ? "Clothsy AI" : "offline mock"}</b>
           {credits?.credits != null && <> · {credits.credits} credits left</>}
+          {credits && !credits.unlocked && (
+            <form
+              className="mt-2 flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                localStorage.setItem(CODE_KEY, code);
+                refreshAccount(code);
+              }}
+            >
+              <input
+                className="w-36 rounded border px-2 py-1 text-xs"
+                placeholder="Demo access code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+              />
+              <button className="rounded-full border border-zinc-400 px-3 text-xs">Unlock</button>
+            </form>
+          )}
+          {credits?.unlocked && credits.provider === "clothsy" && code && (
+            <div className="mt-1 text-xs text-green-700">Unlocked for new renders</div>
+          )}
         </div>
       </header>
 
@@ -344,7 +394,7 @@ export default function ClosetCastApp() {
                       <img src={imageSrc(p.bottom.image)} alt={p.bottom.name} className="h-full w-full rounded-lg bg-white object-contain" />
                       {r.status === "running" && (
                         <div className="absolute inset-0 grid place-items-center bg-white/70 text-sm text-zinc-700">
-                          Dressing you: top, then bottom… (about a minute)
+                          {r.progress ?? "Dressing you: top, then bottom…"}
                         </div>
                       )}
                     </div>
@@ -363,10 +413,10 @@ export default function ClosetCastApp() {
                     {r.steps.map((s) => (
                       <div key={s.slot}>
                         {s.slot === "top" ? "Top pass" : "Bottom pass"}: {(s.latencyMs / 1000).toFixed(1)} s
-                        {s.cached ? " (cached, no credit)" : ""}
+                        {s.reused ? " (same look as before, no new credit)" : ""}
                       </div>
                     ))}
-                    <p className="mt-1">{final?.aiContentLabel}</p>
+                    <p className="mt-1">{AI_LABEL_TEXT}</p>
                     {final?.imageUrl?.startsWith("http") && (
                       <a href={final.imageUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block underline">
                         Open original image (keeps its AI label metadata)

@@ -1,65 +1,54 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { NextResponse } from "next/server";
-import { getProvider, tryOnOutfit, type ImageBytes } from "@/lib/tryon";
-import { DEMO_FILES, type ImageRef } from "@/lib/wardrobe";
+import { resolveImage } from "@/lib/images";
+import { canSpend, getProvider, RESULT_URL_PREFIX, type ImageBytes, type PersonInput } from "@/lib/tryon";
 
-const MAX_BYTES = 4 * 1024 * 1024; // Clothsy AI upload limit
-
-async function resolveImage(ref: unknown): Promise<ImageBytes | string> {
-  const r = ref as ImageRef | undefined;
-  if (!r || typeof r !== "object") return "image is missing";
-  if (r.kind === "demo") {
-    if (typeof r.file !== "string" || !DEMO_FILES.has(r.file)) return "unknown demo image";
-    const bytes = await readFile(path.join(process.cwd(), "public", "demo", r.file));
-    return { bytes: new Uint8Array(bytes), mime: "image/jpeg" };
-  }
-  if (r.kind === "data" && typeof r.dataUrl === "string") {
-    const m = /^data:(image\/jpeg|image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(r.dataUrl);
-    if (!m) return "photos must be JPEG or PNG";
-    const bytes = new Uint8Array(Buffer.from(m[2], "base64"));
-    if (bytes.length > MAX_BYTES) return "photo is larger than 4 MB";
-    return { bytes, mime: m[1] as ImageBytes["mime"] };
-  }
-  return "unsupported image";
-}
-
+// Start one try-on pass. The browser then polls GET /api/tryon/{id}.
+// Body: { consent: true, slot: "top" | "bottom", garment: ImageRef, title,
+//         person: ImageRef | { fromTryOnId, url } }  (the second form chains
+//         the bottom pass onto the result of the top pass)
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as {
-    person?: unknown;
-    top?: { image?: unknown; title?: unknown };
-    bottom?: { image?: unknown; title?: unknown };
+    person?: { fromTryOnId?: unknown; url?: unknown } & Record<string, unknown>;
+    garment?: unknown;
+    title?: unknown;
+    slot?: unknown;
     consent?: unknown;
   };
   if (body.consent !== true) {
     return NextResponse.json({ error: "consent is required" }, { status: 400 });
   }
-  if (!body.person || !body.top?.image || !body.bottom?.image) {
-    return NextResponse.json({ error: "person, top and bottom are required" }, { status: 400 });
+  if (body.slot !== "top" && body.slot !== "bottom") {
+    return NextResponse.json({ error: "slot must be top or bottom" }, { status: 400 });
   }
-  const [person, top, bottom] = await Promise.all([
-    resolveImage(body.person),
-    resolveImage(body.top.image),
-    resolveImage(body.bottom.image),
-  ]);
-  for (const r of [person, top, bottom]) {
-    if (typeof r === "string") return NextResponse.json({ error: r }, { status: 400 });
+  if (!body.person || !body.garment) {
+    return NextResponse.json({ error: "person and garment are required" }, { status: 400 });
   }
-  const title = (t: unknown, fallback: string) =>
-    typeof t === "string" && t.trim() ? t.trim().slice(0, 120) : fallback;
 
-  const provider = getProvider();
-  const started = Date.now();
-  const steps = await tryOnOutfit(
-    provider,
-    person as ImageBytes,
-    { image: top as ImageBytes, title: title(body.top.title, "Top") },
-    { image: bottom as ImageBytes, title: title(body.bottom.title, "Bottom") },
-  );
-  return NextResponse.json({
-    provider: provider.name,
-    totalMs: Date.now() - started,
-    creditsUsed: steps.filter((s) => s.status === "succeeded" && !s.cached && s.provider === "clothsy").length,
-    steps,
+  let person: PersonInput;
+  if (typeof body.person.fromTryOnId === "string") {
+    const url = body.person.url;
+    // Only chain onto a Clothsy result image, never an arbitrary URL.
+    if (typeof url !== "string" || !url.startsWith(RESULT_URL_PREFIX)) {
+      return NextResponse.json({ error: "invalid previous result" }, { status: 400 });
+    }
+    person = { url, fromTryOnId: body.person.fromTryOnId };
+  } else {
+    const img = await resolveImage(body.person);
+    if (typeof img === "string") return NextResponse.json({ error: img }, { status: 400 });
+    person = { image: img };
+  }
+  const garment = await resolveImage(body.garment);
+  if (typeof garment === "string") return NextResponse.json({ error: garment }, { status: 400 });
+
+  const title =
+    typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 120) : body.slot;
+  const job = await getProvider().start({
+    person,
+    garment: garment as ImageBytes,
+    garmentTitle: title,
+    slot: body.slot,
+    consent: true,
+    allowSpend: canSpend(req.headers.get("x-access-code")),
   });
+  return NextResponse.json(job);
 }
