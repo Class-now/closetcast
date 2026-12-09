@@ -41,3 +41,7 @@ Deploy to Cloudflare Workers (OpenNext): `npx opennextjs-cloudflare build && npx
 ## Demo images
 
 The demo model and garments are synthetic images used unmodified: Glance VTON Synthetic Pairs (CC BY 4.0) and OpenVTO demo assets (MIT). See [public/demo/CREDITS.md](public/demo/CREDITS.md).
+
+## License
+
+The code is released under the [MIT License](LICENSE). The demo images keep their own licences listed in [public/demo/CREDITS.md](public/demo/CREDITS.md).

@@ -162,9 +162,6 @@ function friendly(e: unknown): string {
   return "Could not reach the try-on service.";
 }
 
-// Idempotency key -> try-on id, so repeated looks are recognised as reused.
-const startedJobs = new Map<string, string>();
-
 export function createClothsyProvider(key: string): TryOnProvider {
   return {
     name: "clothsy",
@@ -196,11 +193,11 @@ export function createClothsyProvider(key: string): TryOnProvider {
           headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey },
           body: JSON.stringify(body),
         })) as ApiTryOn;
-        // A try-on that is already finished when it is created can only be an
-        // earlier one returned for the same Idempotency-Key.
-        const reused = startedJobs.get(idemKey) === created.id || created.status === "success";
-        startedJobs.set(idemKey, created.id);
-        return toJob(created, reused);
+        // POST /tryons always answers `pending`, even when the Idempotency-Key
+        // returned an earlier try-on. One free read tells them apart: a try-on
+        // that is already finished right after it was "created" is the earlier one.
+        const now = (await clothsyFetch(`/tryons/${encodeURIComponent(created.id)}`, key)) as ApiTryOn;
+        return toJob(now, now.status !== "pending");
       } catch (e) {
         return { id: "", status: "failed", message: friendly(e), provider: "clothsy", reused: false };
       }

@@ -134,6 +134,7 @@ export default function ClosetCastApp() {
     });
     let job = await res.json();
     if (!res.ok) throw new Error(job.error ?? `HTTP ${res.status}`);
+    const reused = Boolean(job.reused);
     while (job.status === "pending") {
       if (Date.now() - started > 180_000) throw new Error("The try-on took too long. Please try again.");
       onProgress(`${slot === "top" ? "Top" : "Bottom"} pass: ${Math.round((Date.now() - started) / 1000)} s…`);
@@ -141,7 +142,7 @@ export default function ClosetCastApp() {
       const poll = await fetch(`/api/tryon/${encodeURIComponent(job.id)}`);
       job = await poll.json();
     }
-    return { ...job, slot, latencyMs: Date.now() - started };
+    return { ...job, reused, slot, latencyMs: Date.now() - started };
   }
 
   async function render(p: OutfitPick) {
