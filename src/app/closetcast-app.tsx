@@ -155,12 +155,31 @@ export default function ClosetCastApp() {
     label: string,
   ): Promise<Step> {
     const started = Date.now();
-    const res = await fetch("/api/tryon", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-access-code": code },
-      body: JSON.stringify({ consent, slot, person: personRef, garment: g.image, title: g.name }),
-    });
-    let job = await res.json();
+    const start = async () => {
+      const res = await fetch("/api/tryon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-access-code": code },
+        body: JSON.stringify({ consent, slot, person: personRef, garment: g.image, title: g.name }),
+      });
+      const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      return { res, body };
+    };
+    // Starting a pass is safe to repeat: the same Idempotency-Key never charges
+    // twice. So a start that could not reach the service is retried once.
+    const transient = (r: { res: Response; body: { status?: string; id?: string; message?: string } }) =>
+      r.res.status >= 500 ||
+      (r.body.status === "failed" && !r.body.id && /service|reach/i.test(r.body.message ?? ""));
+    let first: Awaited<ReturnType<typeof start>> | null = null;
+    try {
+      first = await start();
+    } catch {}
+    if (!first || transient(first)) {
+      onProgress(`${label}: retrying…`);
+      await new Promise((r) => setTimeout(r, 2000));
+      first = await start();
+    }
+    const { res } = first;
+    let job = first.body;
     if (!res.ok) throw new Error(job.error ?? `HTTP ${res.status}`);
     const reused = Boolean(job.reused);
     while (job.status === "pending") {

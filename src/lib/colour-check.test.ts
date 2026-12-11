@@ -59,6 +59,7 @@ test("chest box maps to pixels inside the image", () => {
 test("the order is only changed when the first garment shifted visibly and the re-render kept colours better", () => {
   assert.equal(needsReorder(0.7), false);
   assert.equal(needsReorder(43.8), true);
+  assert.equal(needsReorder(13.6), true); // light blue oxford came back almost white
   assert.equal(chooseOrder(0.7), "top-first");
   assert.equal(chooseOrder(43.8, 0.5), "bottom-first");
   assert.equal(chooseOrder(20, 30), "top-first"); // the re-render was worse

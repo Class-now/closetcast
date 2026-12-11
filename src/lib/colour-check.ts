@@ -18,8 +18,10 @@ export type Box = readonly [number, number, number, number];
 export const CHEST: Box = [0.42, 0.22, 0.58, 0.38];
 export const THIGHS: Box = [0.4, 0.55, 0.6, 0.7];
 
-// ΔE above this is a change you can see at a glance (dark blue -> grey is ~40).
-export const VISIBLE_SHIFT = 15;
+// ΔE above this is a change you can see. Garments that kept their colour
+// measured 0.2 to 0.8 on the live API; a light blue shirt that came back almost
+// white measured 13.6, and dark blue to grey is about 40.
+export const VISIBLE_SHIFT = 8;
 
 export type Lab = [number, number, number];
 
