@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { CHEST, regionShift, THIGHS, VISIBLE_SHIFT } from "@/lib/colour-check";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CHEST, chooseOrder, needsReorder, regionShift, THIGHS, VISIBLE_SHIFT } from "@/lib/colour-check";
 import { OCCASIONS, pickOutfits, type OccasionId, type OutfitPick, type Weather } from "@/lib/stylist";
 import {
   DEMO_PERSON,
@@ -26,6 +26,9 @@ interface Step {
   latencyMs: number;
   provider: "mock" | "clothsy";
   reused: boolean;
+  // Another look rendered at the same time needed the same pass (same photo,
+  // same garment), so the two looks share it.
+  shared?: boolean;
 }
 
 // What the colour check measured: how much the garment placed first changed
@@ -98,6 +101,13 @@ export default function ClosetCastApp() {
   } | null>(null);
   const [adding, setAdding] = useState(false);
   const [code, setCode] = useState("");
+  // "Try on all": when it started and how long until every look was ready.
+  const [allRun, setAllRun] = useState<{ count: number; ms?: number } | null>(null);
+  // The look the user chose for each occasion, after seeing the try-ons.
+  const [chosen, setChosen] = useState<Record<string, string>>({});
+  // Passes in flight, so two looks rendered together that need the same pass
+  // (same photo + same top) share one try-on instead of starting it twice.
+  const inFlight = useRef(new Map<string, Promise<Step>>());
 
   const refreshAccount = useCallback((accessCode: string) => {
     fetch("/api/account", { headers: { "x-access-code": accessCode } })
@@ -163,6 +173,35 @@ export default function ClosetCastApp() {
     return { ...job, reused, slot, label, latencyMs: Date.now() - started };
   }
 
+  // runPass, but a pass that another look is already running is shared.
+  async function sharedPass(
+    slot: GarmentSlot,
+    personRef: ImageRef | { fromTryOnId: string; url: string },
+    g: Garment,
+    onProgress: (msg: string) => void,
+    label: string,
+  ): Promise<Step> {
+    const who =
+      "fromTryOnId" in personRef
+        ? `tryon:${personRef.fromTryOnId}`
+        : personRef.kind === "demo"
+          ? `demo:${personRef.file}`
+          : `photo:${personRef.dataUrl.length}:${personRef.dataUrl.slice(-64)}`;
+    const key = `${slot}|${who}|${g.id}`;
+    const running = inFlight.current.get(key);
+    if (running) {
+      onProgress(`${label}: shared with another look…`);
+      return { ...(await running), shared: true };
+    }
+    const p = runPass(slot, personRef, g, onProgress, label);
+    inFlight.current.set(key, p);
+    try {
+      return await p;
+    } finally {
+      inFlight.current.delete(key);
+    }
+  }
+
   async function render(p: OutfitPick) {
     const key = outfitKey(p);
     const set = (s: RenderState) => setRenders((r) => ({ ...r, [key]: s }));
@@ -178,30 +217,28 @@ export default function ClosetCastApp() {
       set({ status: "error", steps, totalMs: Date.now() - started, error: failed?.message });
     };
     try {
-      const top = await runPass("top", person, p.top, onProgress, "Top pass");
+      const top = await sharedPass("top", person, p.top, onProgress, "Top pass");
       steps.push(top);
       if (!ok(top)) return fail();
-      const bottom = await runPass("bottom", chain(top), p.bottom, onProgress, "Bottom pass");
+      const bottom = await sharedPass("bottom", chain(top), p.bottom, onProgress, "Bottom pass");
       steps.push(bottom);
       if (!ok(bottom)) return fail();
 
-      // Colour check: did the bottom pass repaint the top?
+      // Order check: did the top keep its colour through the bottom pass?
       onProgress("Checking that the top kept its colour…");
       const check: ColourCheck = { topFirst: await regionShift(top.imageUrl!, bottom.imageUrl!, CHEST), used: "top-first" };
       let finalUrl = bottom.imageUrl!;
-      if (check.topFirst > VISIBLE_SHIFT) {
-        // Re-render in the other order: trousers first, then the top on them.
-        const b2 = await runPass("bottom", person, p.bottom, onProgress, "Bottom pass (re-render, bottom first)");
+      if (needsReorder(check.topFirst)) {
+        // Render in the other order too: trousers first, then the top on them.
+        const b2 = await sharedPass("bottom", person, p.bottom, onProgress, "Bottom pass (order check: trousers first)");
         steps.push(b2);
         if (ok(b2)) {
-          const t2 = await runPass("top", chain(b2), p.top, onProgress, "Top pass (re-render)");
+          const t2 = await sharedPass("top", chain(b2), p.top, onProgress, "Top pass (order check)");
           steps.push(t2);
           if (ok(t2)) {
             check.bottomFirst = await regionShift(b2.imageUrl!, t2.imageUrl!, THIGHS);
-            if (check.bottomFirst < check.topFirst) {
-              check.used = "bottom-first";
-              finalUrl = t2.imageUrl!;
-            }
+            check.used = chooseOrder(check.topFirst, check.bottomFirst);
+            if (check.used === "bottom-first") finalUrl = t2.imageUrl!;
           }
         }
       }
@@ -212,12 +249,17 @@ export default function ClosetCastApp() {
     }
   }
 
+  // All looks start at once and render in parallel; the time until the last
+  // one is ready is shown above the cards.
   async function renderAll() {
-    for (const p of picks) {
-      if (renders[outfitKey(p)]?.status === "done") continue;
-      await render(p);
-    }
+    const todo = picks.filter((p) => renders[outfitKey(p)]?.status !== "done");
+    const started = Date.now();
+    setAllRun({ count: todo.length });
+    await Promise.all(todo.map((p) => render(p)));
+    setAllRun({ count: todo.length, ms: Date.now() - started });
   }
+
+  const occasionLabel = OCCASIONS.find((o) => o.id === occasion)?.label ?? "";
 
   function markWorn(p: OutfitPick) {
     if (!stored) return;
@@ -227,7 +269,9 @@ export default function ClosetCastApp() {
     save({ ...stored, worn });
   }
 
-  if (!stored) return <div className="p-10 text-zinc-500">Loading your closet…</div>;
+  // Shown in the server-rendered HTML and until the closet is read from the
+  // browser, so the first paint already explains how to use the app.
+  if (!stored) return <Intro />;
 
   const tops = wardrobe.filter((g) => g.slot === "top");
   const bottoms = wardrobe.filter((g) => g.slot === "bottom");
@@ -290,7 +334,7 @@ export default function ClosetCastApp() {
             and the bottom and keeps your shoes.{" "}
             {stored.person
               ? "Using your photo."
-              : `Using a synthetic demo model, in ${dressy ? "leather shoes for this dressier occasion" : "trainers for this casual occasion"}.`}
+              : `Using a synthetic demo model, in ${dressy ? "leather shoes for this dressier occasion" : "casual boots for this casual occasion"}.`}
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
             <label className="cursor-pointer rounded-full border border-zinc-300 px-4 py-1.5 hover:bg-zinc-50">
@@ -413,24 +457,57 @@ export default function ClosetCastApp() {
               className="rounded-full bg-zinc-900 px-5 py-2 text-sm text-white disabled:opacity-40"
               title={consent ? "" : "Tick the consent box in step 1 first"}
             >
-              Try on all {picks.length} ({picks.length * 2} credits)
+              Try on all {picks.length} at once (up to {picks.length * 2} credits)
             </button>
           )}
         </div>
-        {picks.length === 0 && (
-          <p className="rounded-xl bg-zinc-50 p-4 text-sm text-zinc-600">
-            Nothing in your closet fits this occasion yet. Add a top and a bottom that suit it.
+        {allRun && (
+          <p className="mb-3 text-sm text-zinc-700">
+            {allRun.ms === undefined
+              ? `Rendering ${allRun.count} looks in parallel…`
+              : `All ${allRun.count} looks ready in ${(allRun.ms / 1000).toFixed(1)} s (rendered in parallel).`}
           </p>
         )}
+        {picks.length === 0 && (
+          <p className="rounded-xl bg-zinc-50 p-4 text-sm text-zinc-600">
+            Nothing in your closet is a strong match for this occasion yet. Add a top and a bottom that suit it.
+          </p>
+        )}
+        {picks.length > 0 && picks.length < 3 && (
+          <p className="mb-3 rounded-xl bg-zinc-50 p-3 text-sm text-zinc-600">
+            Only {picks.length} {picks.length === 1 ? "outfit" : "outfits"} in your closet{" "}
+            {picks.length === 1 ? "is" : "are"} a strong match for {occasionLabel.toLowerCase()}, so weaker ones are
+            not shown.
+          </p>
+        )}
+        {(() => {
+          // The choice made after seeing the try-ons, and whether it overruled the match score.
+          const pickKey = chosen[occasion];
+          const idx = picks.findIndex((p) => outfitKey(p) === pickKey);
+          if (idx < 0) return null;
+          return (
+            <p className="mb-3 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">
+              {idx === 0
+                ? `You chose Look 1 for ${occasionLabel.toLowerCase()}, the top match, after seeing it on you.`
+                : `You chose Look ${idx + 1} after the try-on, over Look 1 with the higher match (${Math.round(picks[0].score * 100)}% vs ${Math.round(picks[idx].score * 100)}%). Seeing it on you changed the pick.`}
+            </p>
+          );
+        })()}
         <div className="grid gap-5 md:grid-cols-3">
           {picks.map((p, i) => {
             const key = outfitKey(p);
             const r = renders[key] ?? { status: "idle" };
             const finalUrl = r.finalUrl;
             return (
-              <article key={key} className="flex flex-col rounded-2xl border border-zinc-200 p-4">
+              <article
+                key={key}
+                className={`flex flex-col rounded-2xl border p-4 ${chosen[occasion] === key ? "border-green-600 ring-2 ring-green-600" : "border-zinc-200"}`}
+              >
                 <div className="flex items-baseline justify-between">
-                  <h3 className="font-semibold">Look {i + 1}</h3>
+                  <h3 className="font-semibold">
+                    Look {i + 1}
+                    {chosen[occasion] === key && <span className="ml-2 text-xs font-medium text-green-700">Your pick</span>}
+                  </h3>
                   <span className="text-xs text-zinc-500">match {Math.round(p.score * 100)}%</span>
                 </div>
                 <div className="relative mt-3 aspect-[3/4] w-full overflow-hidden rounded-xl bg-zinc-100">
@@ -469,7 +546,11 @@ export default function ClosetCastApp() {
                     {r.steps.map((s) => (
                       <div key={s.label}>
                         {s.label}: {(s.latencyMs / 1000).toFixed(1)} s
-                        {s.reused ? " (same look as before, no new credit)" : ""}
+                        {s.shared
+                          ? " (shared with another look, no new credit)"
+                          : s.reused
+                            ? " (same look as before, no new credit)"
+                            : " (new render)"}
                       </div>
                     ))}
                     {r.check && <ColourCheckNote check={r.check} />}
@@ -489,6 +570,14 @@ export default function ClosetCastApp() {
                   >
                     {r.status === "done" ? "Render again" : "Try it on"}
                   </button>
+                  {r.status === "done" && (
+                    <button
+                      onClick={() => setChosen((c) => ({ ...c, [occasion]: key }))}
+                      className="rounded-full border border-green-700 px-3 py-1.5 text-sm text-green-800"
+                    >
+                      Choose
+                    </button>
+                  )}
                   <button onClick={() => markWorn(p)} className="rounded-full border border-zinc-300 px-3 py-1.5 text-sm">
                     I wore this
                   </button>
@@ -515,17 +604,43 @@ function ColourCheckNote({ check }: { check: ColourCheck }) {
   if (check.bottomFirst === undefined)
     return check.topFirst > VISIBLE_SHIFT ? (
       <p className="mt-1 text-amber-700">
-        Colour check: the bottom pass changed the top&apos;s colour (ΔE {check.topFirst}), and the re-render did not finish.
+        Order check: the top shifted by ΔE {check.topFirst} in this order; press &quot;Render again&quot; to try trousers first.
       </p>
     ) : (
-      <p className="mt-1 text-green-700">Colour check: the top kept its colour through the bottom pass (ΔE {check.topFirst}).</p>
+      <p className="mt-1 text-green-700">Colour check passed: the top kept its colour (ΔE {check.topFirst}).</p>
     );
-  return (
-    <p className={`mt-1 ${check.used === "bottom-first" && check.bottomFirst <= VISIBLE_SHIFT ? "text-green-700" : "text-amber-700"}`}>
-      Colour check: the bottom pass changed the top&apos;s colour (ΔE {check.topFirst}), so the look was re-rendered bottom
-      first; the trousers then changed by ΔE {check.bottomFirst}
-      {check.used === "bottom-first" ? ", and that render is shown." : ", so the first render is shown."}
+  return check.used === "bottom-first" ? (
+    <p className={`mt-1 ${check.bottomFirst <= VISIBLE_SHIFT ? "text-green-700" : "text-amber-700"}`}>
+      Order check: re-rendered trousers first, so both garments keep their colours (ΔE {check.bottomFirst}, top first was{" "}
+      {check.topFirst}).
     </p>
+  ) : (
+    <p className="mt-1 text-amber-700">
+      Order check: both orders tried (top first ΔE {check.topFirst}, trousers first ΔE {check.bottomFirst}); the closer one is
+      shown.
+    </p>
+  );
+}
+
+// First paint (server-rendered): what the app does and how to try it.
+function Intro() {
+  return (
+    <div className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-8">
+      <h1 className="text-3xl font-semibold tracking-tight">ClosetCast</h1>
+      <p className="mt-2 text-zinc-600">
+        Wear what you already own. Pick an occasion, get three outfits from your own closet, and see each one on you
+        with the Clothsy AI try-on API before you get dressed.
+      </p>
+      <h2 className="mt-6 text-lg font-semibold">How to try it</h2>
+      <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-zinc-700">
+        <li>Enter your access code at the top right and press Unlock.</li>
+        <li>Keep the synthetic demo model or upload a full-length photo of an adult who agreed to it, and tick the consent box.</li>
+        <li>Choose an occasion and the weather: the stylist picks three looks from your closet and explains each one.</li>
+        <li>Press &quot;Try on all&quot;: each look is rendered on the photo in two chained passes, top then trousers.</li>
+        <li>Compare the looks side by side and choose the one you will wear.</li>
+      </ol>
+      <p className="mt-6 text-sm text-zinc-500">Loading your closet…</p>
+    </div>
   );
 }
 

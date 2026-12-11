@@ -39,6 +39,10 @@ export interface OutfitPick {
   reasons: string[];
 }
 
+// A pick below this match is not shown: a weak third look ("slightly more
+// relaxed than usual") is worse advice than two strong ones.
+export const MIN_SCORE = 0.7;
+
 const WEATHER_WARMTH: Record<Weather, number> = { hot: 1, mild: 2, cold: 3 };
 
 // Pairs that read as one intentional look. Neutral goes with everything.
@@ -113,7 +117,9 @@ export function pickOutfits(
         0.1 * freshness -
         (gap >= 2 ? 0.1 : 0) -
         (seasonClash ? 0.2 : 0);
-      candidates.push({ top, bottom, score: Math.round(score * 100) / 100, reasons });
+      const rounded = Math.round(score * 100) / 100;
+      if (rounded < MIN_SCORE) continue;
+      candidates.push({ top, bottom, score: rounded, reasons });
     }
   }
 
@@ -121,7 +127,8 @@ export function pickOutfits(
 
   // Keep the three picks visibly different. First try picks that share no top
   // and no bottom; then allow a piece twice; small closets finally fill with
-  // the next best even if pieces repeat.
+  // the next best even if pieces repeat. Only picks at or above MIN_SCORE are
+  // candidates, so an occasion the closet cannot dress well gets fewer looks.
   const picks: OutfitPick[] = [];
   const used = new Map<string, number>();
   const take = (c: OutfitPick) => {

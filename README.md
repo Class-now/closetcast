@@ -6,10 +6,10 @@ You photograph the clothes already in your closet once. For an upcoming occasion
 
 ## What it does
 
-1. **Your photo** — a full-length photo of an adult, in the shoes you plan to wear (a try-on changes the top and the bottom and keeps the shoes), with an explicit consent checkbox. Nothing is rendered until it is ticked. Without a photo, a synthetic demo model is used: in leather shoes for dressier occasions and in trainers for casual ones.
+1. **Your photo** — a full-length photo of an adult, in the shoes you plan to wear (a try-on changes the top and the bottom and keeps the shoes), with an explicit consent checkbox. Nothing is rendered until it is ticked. Without a photo, a synthetic demo model is used: the same young man in leather shoes for dressier occasions and in casual boots for casual ones.
 2. **Your closet** — add garments from your phone (photo, name, top/bottom, colour family, dress level, warmth). The closet is stored in your browser only. Photos are shrunk to about 1600 px JPEG before upload, as the API guide recommends.
-3. **Occasion and weather** — the stylist scores every top × bottom combination for dress level, colour harmony, season and how recently each piece was worn, explains each pick, and keeps the three looks visibly different: it first looks for three picks that share no top and no bottom, and only repeats a piece when the closet is too small. With the 10-piece demo closet (4 tops × 6 bottoms = 24 outfits), the job-interview picks use three different trousers.
-4. **Compare three looks** — each look is rendered on your photo; you see the latency of each pass, an on-screen "AI-generated preview" label, and a link to the original image file (which keeps Clothsy AI's XMP AI label). "I wore this" feeds back into the rotation.
+3. **Occasion and weather** — the stylist scores every top × bottom combination for dress level, colour harmony, season and how recently each piece was worn, explains each pick, and keeps the three looks visibly different: it first looks for three picks that share no top and no bottom, and only repeats a piece when the closet is too small. A combination below a 70% match is never shown, so a closet that cannot dress an occasion well gets fewer looks instead of weak ones. With the 12-piece demo closet (5 tops × 7 bottoms = 35 outfits), the job-interview picks use three different trousers at 93%, 93% and 89%.
+4. **Compare three looks** — "Try on all 3" renders the looks in parallel and shows the time until the last one is ready; a pass two looks need (same photo, same top) is run once and shared. Each card shows the latency of each pass, the colour check, an on-screen "AI-generated preview" label, and a link to the original image file (which keeps Clothsy AI's XMP AI label). "Choose" records the look you picked after seeing them on you, and says so when it is not the top match; "I wore this" feeds back into the rotation.
 
 ## How it uses the Clothsy AI API
 
@@ -19,6 +19,7 @@ All calls are server-side (`src/lib/tryon.ts`); the key is read only from `CLOTH
 - `POST /tryons` + `GET /tryons/{id}` — the server starts each pass and answers at once; the browser polls `GET /api/tryon/{id}` every 2.5 s with live progress and a 3-minute give-up, as the API guide recommends for storefronts. Server calls retry on `429`/`5xx`, honouring `Retry-After`.
 - **Two-pass outfit** — the top is rendered on the person, then the `resultUrl` of that pass is the `personImageUrl` of the bottom pass, so the whole outfit appears on one photo.
 - **Idempotency** — the `Idempotency-Key` is a hash of (person photo, garment photo, slot; for the bottom pass, the id of the top pass), so a retried or repeated look returns the earlier try-on instead of charging another credit, even after a server restart. Measured on the live site: a repeated look came back in 7 s with 0 credits, a new look took 36 s + 59 s and 2 credits.
+- **Order check** — after each look the browser measures the mean Lab colour of the chest before and after the bottom pass (`src/lib/colour-check.ts`). Above ΔE 15 it also renders the look trousers first and shows the order that keeps both garments closest to their own colours.
 - `title` — each garment's name is sent so the engine knows what kind of garment it is placing.
 - `GET /account` — remaining credits are shown in the header.
 - **AI content label** — every result is labelled on screen, the API's own XMP label is preserved by linking to the original file, and failures show the API's refund message.
@@ -31,6 +32,10 @@ https://closetcast.shotaro-takakura.workers.dev — the public site shares one p
 - the **judges' code**, sent to the organisers, has no daily cap.
 
 A pass that was rendered before is returned through its Idempotency-Key for 0 credits and is never counted, so a capped code can still reopen earlier looks. The daily count and the try-on id behind each key are kept in Cloudflare KV.
+
+## Tests
+
+`npm test` runs the unit tests with Node's built-in test runner (no extra packages): the colour maths and the order decision (`src/lib/colour-check.test.ts`) and the stylist's minimum match, distinct interview trousers and rotation (`src/lib/stylist.test.ts`).
 
 ## Run
 
