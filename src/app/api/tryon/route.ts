@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { resolveImage } from "@/lib/images";
-import { canSpend, getProvider, RESULT_URL_PREFIX, type ImageBytes, type PersonInput } from "@/lib/tryon";
+import { tierFor } from "@/lib/budget";
+import { getProvider, RESULT_URL_PREFIX, type ImageBytes, type PersonInput } from "@/lib/tryon";
 
 // Start one try-on pass. The browser then polls GET /api/tryon/{id}.
 // Body: { consent: true, slot: "top" | "bottom", garment: ImageRef, title,
@@ -48,7 +49,7 @@ export async function POST(req: Request) {
     garmentTitle: title,
     slot: body.slot,
     consent: true,
-    allowSpend: canSpend(req.headers.get("x-access-code")),
+    tier: tierFor(req.headers.get("x-access-code")),
   });
   return NextResponse.json(job);
 }

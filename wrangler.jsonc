@@ -8,11 +8,20 @@
     "directory": ".open-next/assets",
     "binding": "ASSETS"
   },
+  "kv_namespaces": [
+    {
+      // Daily count of new (paid) try-on passes per access code, and the
+      // try-on id behind each Idempotency-Key so a capped code can still reuse looks.
+      "binding": "CLOSETCAST_KV",
+      "id": "eac5b983b1cf4534b090c831cbe88ebf"
+    }
+  ],
   "services": [
     {
       "binding": "WORKER_SELF_REFERENCE",
       "service": "closetcast"
     }
   ]
-  // Secrets (set with `wrangler secret put`): CLOTHSY_API_KEY, CLOSETCAST_ACCESS_CODE
+  // Secrets (set with `wrangler secret put`): CLOTHSY_API_KEY,
+  // CLOSETCAST_ACCESS_CODE (judges, no daily cap), CLOSETCAST_PUBLIC_CODE (published, capped)
 }

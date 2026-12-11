@@ -37,7 +37,11 @@ export function imageSrc(ref: ImageRef): string {
   return ref.kind === "demo" ? `/demo/${ref.file}` : ref.dataUrl;
 }
 
+// Two photos of synthetic demo models: one in trainers for casual occasions and
+// one in leather shoes for dressier ones, because a try-on changes the top and
+// the bottom but keeps the shoes in the photo.
 export const DEMO_PERSON: ImageRef = { kind: "demo", file: "person.jpg" };
+export const DEMO_PERSON_DRESSY: ImageRef = { kind: "demo", file: "person-dressy.jpg" };
 
 export const DEMO_WARDROBE: Garment[] = [
   {
@@ -86,6 +90,24 @@ export const DEMO_WARDROBE: Garment[] = [
     image: { kind: "demo", file: "bottom-brown-chinos.jpg" },
   },
   {
+    id: "demo-charcoal",
+    name: "Charcoal dress trousers",
+    slot: "bottom",
+    color: "neutral",
+    formality: 5,
+    warmth: 2,
+    image: { kind: "demo", file: "bottom-charcoal-trousers.jpg" },
+  },
+  {
+    id: "demo-stone",
+    name: "Stone cotton chinos",
+    slot: "bottom",
+    color: "neutral",
+    formality: 3,
+    warmth: 2,
+    image: { kind: "demo", file: "bottom-stone-chinos.jpg" },
+  },
+  {
     id: "demo-jeans",
     name: "Dark wash straight jeans",
     slot: "bottom",
@@ -117,5 +139,6 @@ export const DEMO_WARDROBE: Garment[] = [
 // Only files that really ship in /public/demo may be referenced by name.
 export const DEMO_FILES = new Set<string>([
   "person.jpg",
+  "person-dressy.jpg",
   ...DEMO_WARDROBE.map((g) => (g.image.kind === "demo" ? g.image.file : "")),
 ]);

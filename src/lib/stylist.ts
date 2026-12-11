@@ -74,7 +74,7 @@ export function pickOutfits(
     for (const bottom of bottoms) {
       const formality = (top.formality + bottom.formality) / 2;
       const drift = Math.abs(formality - occasion.formality);
-      if (drift > occasion.tolerance) continue;
+      if (drift > occasion.tolerance + 1e-9) continue;
       // A big formality gap between pieces (oxford with gym shorts) is a clash.
       const gap = Math.abs(top.formality - bottom.formality);
       if (gap >= 3) continue;
@@ -119,22 +119,31 @@ export function pickOutfits(
 
   candidates.sort((a, b) => b.score - a.score);
 
-  // Keep the three picks visibly different: no piece appears in every pick and
-  // the same top or bottom is used at most twice.
+  // Keep the three picks visibly different. First try picks that share no top
+  // and no bottom; then allow a piece twice; small closets finally fill with
+  // the next best even if pieces repeat.
   const picks: OutfitPick[] = [];
   const used = new Map<string, number>();
-  for (const c of candidates) {
-    if (picks.length >= count) break;
-    if ((used.get(c.top.id) ?? 0) >= 1 && (used.get(c.bottom.id) ?? 0) >= 1) continue;
-    if ((used.get(c.top.id) ?? 0) >= 2 || (used.get(c.bottom.id) ?? 0) >= 2) continue;
+  const take = (c: OutfitPick) => {
     picks.push(c);
     used.set(c.top.id, (used.get(c.top.id) ?? 0) + 1);
     used.set(c.bottom.id, (used.get(c.bottom.id) ?? 0) + 1);
+  };
+  for (const maxUse of [1, 2]) {
+    for (const c of candidates) {
+      if (picks.length >= count) break;
+      if (picks.includes(c)) continue;
+      const t = used.get(c.top.id) ?? 0;
+      const b = used.get(c.bottom.id) ?? 0;
+      if (t >= maxUse || b >= maxUse) continue;
+      if (t >= 1 && b >= 1) continue; // each new pick brings at least one new piece
+      take(c);
+    }
   }
-  // Small closets: fill with the next best even if pieces repeat.
   for (const c of candidates) {
     if (picks.length >= count) break;
-    if (!picks.includes(c)) picks.push(c);
+    if (!picks.includes(c)) take(c);
   }
+  picks.sort((a, b) => b.score - a.score);
   return picks;
 }

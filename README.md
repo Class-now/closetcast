@@ -6,9 +6,9 @@ You photograph the clothes already in your closet once. For an upcoming occasion
 
 ## What it does
 
-1. **Your photo** — a full-length photo of an adult (or the bundled synthetic demo model), with an explicit consent checkbox. Nothing is rendered until it is ticked.
+1. **Your photo** — a full-length photo of an adult, in the shoes you plan to wear (a try-on changes the top and the bottom and keeps the shoes), with an explicit consent checkbox. Nothing is rendered until it is ticked. Without a photo, a synthetic demo model is used: in leather shoes for dressier occasions and in trainers for casual ones.
 2. **Your closet** — add garments from your phone (photo, name, top/bottom, colour family, dress level, warmth). The closet is stored in your browser only. Photos are shrunk to about 1600 px JPEG before upload, as the API guide recommends.
-3. **Occasion and weather** — the stylist scores every top × bottom combination for dress level, colour harmony, season and how recently each piece was worn, explains each pick, and keeps the three looks visibly different.
+3. **Occasion and weather** — the stylist scores every top × bottom combination for dress level, colour harmony, season and how recently each piece was worn, explains each pick, and keeps the three looks visibly different: it first looks for three picks that share no top and no bottom, and only repeats a piece when the closet is too small. With the 10-piece demo closet (4 tops × 6 bottoms = 24 outfits), the job-interview picks use three different trousers.
 4. **Compare three looks** — each look is rendered on your photo; you see the latency of each pass, an on-screen "AI-generated preview" label, and a link to the original image file (which keeps Clothsy AI's XMP AI label). "I wore this" feeds back into the rotation.
 
 ## How it uses the Clothsy AI API
@@ -25,7 +25,12 @@ All calls are server-side (`src/lib/tryon.ts`); the key is read only from `CLOTH
 
 ## Live demo
 
-https://closetcast.shotaro-takakura.workers.dev — new renders need the demo access code given in the submission's testing instructions (the public site shares one 100-credit key).
+https://closetcast.shotaro-takakura.workers.dev — the public site shares one prepaid 100-credit key, so new renders need an access code (`src/lib/budget.ts`):
+
+- the **public code** in the submission's testing instructions allows 10 new passes per UTC day and stops while 20 credits or fewer are left, which are kept for judging;
+- the **judges' code**, sent to the organisers, has no daily cap.
+
+A pass that was rendered before is returned through its Idempotency-Key for 0 credits and is never counted, so a capped code can still reopen earlier looks. The daily count and the try-on id behind each key are kept in Cloudflare KV.
 
 ## Run
 
@@ -34,9 +39,9 @@ npm install
 CLOTHSY_API_KEY=... npm run build && npm start
 ```
 
-Without `CLOTHSY_API_KEY` a mock provider is used (it returns the person photo unchanged), so the UI can be developed offline. `CLOSETCAST_ACCESS_CODE`, if set, is required for new paid renders.
+Without `CLOTHSY_API_KEY` a mock provider is used (it returns the person photo unchanged), so the UI can be developed offline. When `CLOSETCAST_ACCESS_CODE` (judges) or `CLOSETCAST_PUBLIC_CODE` (public, capped) is set, new paid renders need one of them.
 
-Deploy to Cloudflare Workers (OpenNext): `npx opennextjs-cloudflare build && npx opennextjs-cloudflare deploy`, with `CLOTHSY_API_KEY` and `CLOSETCAST_ACCESS_CODE` set by `wrangler secret put`.
+Deploy to Cloudflare Workers (OpenNext): `npx opennextjs-cloudflare build && npx opennextjs-cloudflare deploy`, with `CLOTHSY_API_KEY`, `CLOSETCAST_ACCESS_CODE` and `CLOSETCAST_PUBLIC_CODE` set by `wrangler secret put` and a KV namespace bound as `CLOSETCAST_KV` (`wrangler.jsonc`).
 
 ## Demo images
 

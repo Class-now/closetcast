@@ -14,6 +14,7 @@
 // the bottom pass.
 
 import { createHash } from "node:crypto";
+import { knownTryOn, recordNewPass, rememberTryOn, spendBlock, type Tier } from "./budget";
 import type { GarmentSlot } from "./wardrobe";
 
 export type { GarmentSlot };
@@ -32,8 +33,8 @@ export interface StartRequest {
   garmentTitle: string;
   slot: GarmentSlot;
   consent: true;
-  // false = never start a paid try-on (public demo without the access code).
-  allowSpend: boolean;
+  // Which access code the browser sent (see budget.ts).
+  tier: Tier;
 }
 
 export interface TryOnJob {
@@ -52,9 +53,6 @@ export interface TryOnProvider {
   start(req: StartRequest): Promise<TryOnJob>;
   get(id: string): Promise<TryOnJob>;
 }
-
-export const AI_LABEL =
-  "AI-generated virtual try-on preview. Fit, colour and drape may differ from the real garment.";
 
 export const RESULT_URL_PREFIX = "https://api.clothsyai.fabricvton.com/";
 
@@ -166,20 +164,24 @@ export function createClothsyProvider(key: string): TryOnProvider {
   return {
     name: "clothsy",
     async start(req) {
-      if (!req.allowSpend)
-        return {
-          id: "",
-          status: "failed",
-          message: "Enter the demo access code (top right) to render a look.",
-          provider: "clothsy",
-          reused: false,
-        };
       const personFp =
         "url" in req.person ? `tryon:${req.person.fromTryOnId}` : `img:${sha256(req.person.image.bytes)}`;
       // Same person + garment + slot -> same Idempotency-Key -> Clothsy returns
       // the earlier try-on instead of charging again.
       const idemKey = `cc_${sha256(`${personFp}|${sha256(req.garment.bytes)}|${req.slot}`).slice(0, 64)}`;
       try {
+        const blocked = await spendBlock(req.tier, async () => (await getAccount())?.credits ?? null);
+        if (blocked) {
+          // A code that may not start new passes can still reopen a look that
+          // was rendered before: reading a try-on is free.
+          const known = await knownTryOn(idemKey);
+          if (known) {
+            const earlier = (await clothsyFetch(`/tryons/${encodeURIComponent(known)}`, key)) as ApiTryOn;
+            if (earlier.status === "success") return toJob(earlier, true);
+          }
+          return { id: "", status: "failed", message: blocked, provider: "clothsy", reused: false };
+        }
+
         const body: Record<string, unknown> = {
           garmentImageId: await uploadImage(key, req.garment),
           title: req.garmentTitle.slice(0, 120),
@@ -197,7 +199,10 @@ export function createClothsyProvider(key: string): TryOnProvider {
         // returned an earlier try-on. One free read tells them apart: a try-on
         // that is already finished right after it was "created" is the earlier one.
         const now = (await clothsyFetch(`/tryons/${encodeURIComponent(created.id)}`, key)) as ApiTryOn;
-        return toJob(now, now.status !== "pending");
+        const reused = now.status !== "pending";
+        await rememberTryOn(idemKey, created.id);
+        if (!reused) await recordNewPass(req.tier);
+        return toJob(now, reused);
       } catch (e) {
         return { id: "", status: "failed", message: friendly(e), provider: "clothsy", reused: false };
       }
@@ -220,13 +225,6 @@ export async function getAccount(): Promise<{ credits: number; scope: string } |
   } catch {
     return null;
   }
-}
-
-// When CLOSETCAST_ACCESS_CODE is set (public deployments), new paid try-ons
-// need that code.
-export function canSpend(code: string | null): boolean {
-  const required = process.env.CLOSETCAST_ACCESS_CODE;
-  return !required || code === required;
 }
 
 export function getProvider(): TryOnProvider {

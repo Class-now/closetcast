@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { OCCASIONS, pickOutfits, type OccasionId, type OutfitPick, type Weather } from "@/lib/stylist";
 import {
   DEMO_PERSON,
+  DEMO_PERSON_DRESSY,
   DEMO_WARDROBE,
   imageSrc,
   type ColorFamily,
@@ -32,9 +33,6 @@ interface RenderState {
   totalMs?: number;
   error?: string;
 }
-
-const AI_LABEL_TEXT =
-  "AI-generated virtual try-on preview. Fit, colour and drape may differ from the real garment.";
 
 const STORE_KEY = "closetcast:v1";
 const CODE_KEY = "closetcast:access-code";
@@ -81,6 +79,9 @@ export default function ClosetCastApp() {
     provider: string;
     credits: number | null;
     unlocked: boolean;
+    tier?: "judge" | "public" | "locked" | "open";
+    publicLeft?: number | null;
+    publicDaily?: number;
   } | null>(null);
   const [adding, setAdding] = useState(false);
   const [code, setCode] = useState("");
@@ -117,7 +118,10 @@ export default function ClosetCastApp() {
   }, [stored]);
 
   const picks = useMemo(() => pickOutfits(wardrobe, occasion, weather), [wardrobe, occasion, weather]);
-  const person = stored?.person ?? DEMO_PERSON;
+  // The demo model changes shoes with the occasion: a try-on replaces the top
+  // and the bottom but keeps the shoes in the photo.
+  const dressy = (OCCASIONS.find((o) => o.id === occasion)?.formality ?? 3) >= 3;
+  const person = stored?.person ?? (dressy ? DEMO_PERSON_DRESSY : DEMO_PERSON);
 
   // One pass = start a try-on, then poll it every 2.5 s (give up after 3 min).
   async function runPass(
@@ -223,7 +227,15 @@ export default function ClosetCastApp() {
             </form>
           )}
           {credits?.unlocked && credits.provider === "clothsy" && code && (
-            <div className="mt-1 text-xs text-green-700">Unlocked for new renders</div>
+            <div className="mt-1 text-xs text-green-700">
+              Unlocked for new renders
+              {credits.tier === "public" && credits.publicLeft != null && (
+                <>
+                  {" "}
+                  · {credits.publicLeft} of {credits.publicDaily} new passes left today
+                </>
+              )}
+            </div>
           )}
         </div>
       </header>
@@ -235,7 +247,11 @@ export default function ClosetCastApp() {
         <div>
           <h2 className="text-lg font-semibold">1. Your photo</h2>
           <p className="mt-1 text-sm text-zinc-600">
-            One full-length photo of an adult, facing the camera. {stored.person ? "Using your photo." : "Using the demo model (a synthetic image)."}
+            One full-length photo of an adult, facing the camera, in the shoes you plan to wear: the try-on changes the top
+            and the bottom and keeps your shoes.{" "}
+            {stored.person
+              ? "Using your photo."
+              : `Using a synthetic demo model, in ${dressy ? "leather shoes for this dressier occasion" : "trainers for this casual occasion"}.`}
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
             <label className="cursor-pointer rounded-full border border-zinc-300 px-4 py-1.5 hover:bg-zinc-50">
@@ -417,7 +433,6 @@ export default function ClosetCastApp() {
                         {s.reused ? " (same look as before, no new credit)" : ""}
                       </div>
                     ))}
-                    <p className="mt-1">{AI_LABEL_TEXT}</p>
                     {final?.imageUrl?.startsWith("http") && (
                       <a href={final.imageUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block underline">
                         Open original image (keeps its AI label metadata)
