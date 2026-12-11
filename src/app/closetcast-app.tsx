@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { CHEST, regionShift, THIGHS, VISIBLE_SHIFT } from "@/lib/colour-check";
 import { OCCASIONS, pickOutfits, type OccasionId, type OutfitPick, type Weather } from "@/lib/stylist";
 import {
   DEMO_PERSON,
@@ -18,6 +19,7 @@ import {
 interface Step {
   id: string;
   slot: GarmentSlot;
+  label: string;
   status: "pending" | "succeeded" | "failed";
   imageUrl?: string;
   message?: string;
@@ -26,12 +28,23 @@ interface Step {
   reused: boolean;
 }
 
+// What the colour check measured: how much the garment placed first changed
+// during the second pass (ΔE), and, if it changed visibly, the same for the
+// re-render in the other order.
+interface ColourCheck {
+  topFirst: number;
+  bottomFirst?: number;
+  used: "top-first" | "bottom-first";
+}
+
 interface RenderState {
   status: "idle" | "running" | "done" | "error";
   progress?: string;
   steps?: Step[];
   totalMs?: number;
   error?: string;
+  finalUrl?: string;
+  check?: ColourCheck;
 }
 
 const STORE_KEY = "closetcast:v1";
@@ -129,6 +142,7 @@ export default function ClosetCastApp() {
     personRef: ImageRef | { fromTryOnId: string; url: string },
     g: Garment,
     onProgress: (msg: string) => void,
+    label: string,
   ): Promise<Step> {
     const started = Date.now();
     const res = await fetch("/api/tryon", {
@@ -141,12 +155,12 @@ export default function ClosetCastApp() {
     const reused = Boolean(job.reused);
     while (job.status === "pending") {
       if (Date.now() - started > 180_000) throw new Error("The try-on took too long. Please try again.");
-      onProgress(`${slot === "top" ? "Top" : "Bottom"} pass: ${Math.round((Date.now() - started) / 1000)} s…`);
+      onProgress(`${label}: ${Math.round((Date.now() - started) / 1000)} s…`);
       await new Promise((r) => setTimeout(r, 2500));
       const poll = await fetch(`/api/tryon/${encodeURIComponent(job.id)}`);
       job = await poll.json();
     }
-    return { ...job, reused, slot, latencyMs: Date.now() - started };
+    return { ...job, reused, slot, label, latencyMs: Date.now() - started };
   }
 
   async function render(p: OutfitPick) {
@@ -155,18 +169,43 @@ export default function ClosetCastApp() {
     set({ status: "running", progress: "Starting…" });
     const started = Date.now();
     const steps: Step[] = [];
-    try {
-      const onProgress = (progress: string) => set({ status: "running", progress, steps: [...steps] });
-      const top = await runPass("top", person, p.top, onProgress);
-      steps.push(top);
-      if (top.status === "succeeded" && top.imageUrl) {
-        // Chain: the dressed-in-the-new-top photo is the person for the bottom.
-        const personNext =
-          top.provider === "clothsy" ? { fromTryOnId: top.id, url: top.imageUrl } : person;
-        steps.push(await runPass("bottom", personNext, p.bottom, onProgress));
-      }
+    const onProgress = (progress: string) => set({ status: "running", progress, steps: [...steps] });
+    // The result of a pass becomes the person image of the next pass.
+    const chain = (s: Step) => (s.provider === "clothsy" ? { fromTryOnId: s.id, url: s.imageUrl! } : person);
+    const ok = (s: Step | undefined) => s?.status === "succeeded" && !!s.imageUrl;
+    const fail = () => {
       const failed = steps.find((s) => s.status === "failed");
-      set({ status: failed ? "error" : "done", steps, totalMs: Date.now() - started, error: failed?.message });
+      set({ status: "error", steps, totalMs: Date.now() - started, error: failed?.message });
+    };
+    try {
+      const top = await runPass("top", person, p.top, onProgress, "Top pass");
+      steps.push(top);
+      if (!ok(top)) return fail();
+      const bottom = await runPass("bottom", chain(top), p.bottom, onProgress, "Bottom pass");
+      steps.push(bottom);
+      if (!ok(bottom)) return fail();
+
+      // Colour check: did the bottom pass repaint the top?
+      onProgress("Checking that the top kept its colour…");
+      const check: ColourCheck = { topFirst: await regionShift(top.imageUrl!, bottom.imageUrl!, CHEST), used: "top-first" };
+      let finalUrl = bottom.imageUrl!;
+      if (check.topFirst > VISIBLE_SHIFT) {
+        // Re-render in the other order: trousers first, then the top on them.
+        const b2 = await runPass("bottom", person, p.bottom, onProgress, "Bottom pass (re-render, bottom first)");
+        steps.push(b2);
+        if (ok(b2)) {
+          const t2 = await runPass("top", chain(b2), p.top, onProgress, "Top pass (re-render)");
+          steps.push(t2);
+          if (ok(t2)) {
+            check.bottomFirst = await regionShift(b2.imageUrl!, t2.imageUrl!, THIGHS);
+            if (check.bottomFirst < check.topFirst) {
+              check.used = "bottom-first";
+              finalUrl = t2.imageUrl!;
+            }
+          }
+        }
+      }
+      set({ status: "done", steps, totalMs: Date.now() - started, finalUrl, check });
       refreshAccount(code);
     } catch (e) {
       set({ status: "error", steps, error: (e as Error).message });
@@ -374,7 +413,7 @@ export default function ClosetCastApp() {
               className="rounded-full bg-zinc-900 px-5 py-2 text-sm text-white disabled:opacity-40"
               title={consent ? "" : "Tick the consent box in step 1 first"}
             >
-              Try on all {picks.length} ({picks.length * 2} credits max)
+              Try on all {picks.length} ({picks.length * 2} credits)
             </button>
           )}
         </div>
@@ -387,7 +426,7 @@ export default function ClosetCastApp() {
           {picks.map((p, i) => {
             const key = outfitKey(p);
             const r = renders[key] ?? { status: "idle" };
-            const final = r.steps?.at(-1);
+            const finalUrl = r.finalUrl;
             return (
               <article key={key} className="flex flex-col rounded-2xl border border-zinc-200 p-4">
                 <div className="flex items-baseline justify-between">
@@ -395,10 +434,10 @@ export default function ClosetCastApp() {
                   <span className="text-xs text-zinc-500">match {Math.round(p.score * 100)}%</span>
                 </div>
                 <div className="relative mt-3 aspect-[3/4] w-full overflow-hidden rounded-xl bg-zinc-100">
-                  {r.status === "done" && final?.imageUrl ? (
+                  {r.status === "done" && finalUrl ? (
                     <>
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={final.imageUrl} alt={`Look ${i + 1} on you`} className="h-full w-full object-cover" />
+                      <img src={finalUrl} alt={`Look ${i + 1} on you`} className="h-full w-full object-cover" />
                       <span className="absolute left-2 top-2 rounded-full bg-black/70 px-2.5 py-1 text-[11px] font-medium text-white">
                         AI-generated preview
                       </span>
@@ -428,13 +467,14 @@ export default function ClosetCastApp() {
                 {r.status === "done" && r.steps && (
                   <div className="mt-3 rounded-lg bg-zinc-50 p-2 text-xs text-zinc-600">
                     {r.steps.map((s) => (
-                      <div key={s.slot}>
-                        {s.slot === "top" ? "Top pass" : "Bottom pass"}: {(s.latencyMs / 1000).toFixed(1)} s
+                      <div key={s.label}>
+                        {s.label}: {(s.latencyMs / 1000).toFixed(1)} s
                         {s.reused ? " (same look as before, no new credit)" : ""}
                       </div>
                     ))}
-                    {final?.imageUrl?.startsWith("http") && (
-                      <a href={final.imageUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block underline">
+                    {r.check && <ColourCheckNote check={r.check} />}
+                    {finalUrl?.startsWith("http") && (
+                      <a href={finalUrl} target="_blank" rel="noreferrer" className="mt-1 inline-block underline">
                         Open original image (keeps its AI label metadata)
                       </a>
                     )}
@@ -468,6 +508,24 @@ export default function ClosetCastApp() {
         OpenVTO demo assets, MIT). See <a className="underline" href="/demo/CREDITS.md">credits</a>.
       </footer>
     </div>
+  );
+}
+
+function ColourCheckNote({ check }: { check: ColourCheck }) {
+  if (check.bottomFirst === undefined)
+    return check.topFirst > VISIBLE_SHIFT ? (
+      <p className="mt-1 text-amber-700">
+        Colour check: the bottom pass changed the top&apos;s colour (ΔE {check.topFirst}), and the re-render did not finish.
+      </p>
+    ) : (
+      <p className="mt-1 text-green-700">Colour check: the top kept its colour through the bottom pass (ΔE {check.topFirst}).</p>
+    );
+  return (
+    <p className={`mt-1 ${check.used === "bottom-first" && check.bottomFirst <= VISIBLE_SHIFT ? "text-green-700" : "text-amber-700"}`}>
+      Colour check: the bottom pass changed the top&apos;s colour (ΔE {check.topFirst}), so the look was re-rendered bottom
+      first; the trousers then changed by ΔE {check.bottomFirst}
+      {check.used === "bottom-first" ? ", and that render is shown." : ", so the first render is shown."}
+    </p>
   );
 }
 
