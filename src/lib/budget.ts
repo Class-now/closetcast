@@ -3,7 +3,8 @@
 // - CLOSETCAST_ACCESS_CODE: the judges' code (sent to the organisers). No daily
 //   cap; it can use the credits kept in reserve for judging.
 // - CLOSETCAST_PUBLIC_CODE: the code printed in the public testing
-//   instructions. At most PUBLIC_DAILY_PASSES new passes per UTC day, and it
+//   instructions. At most publicDailyPasses() new passes per UTC day (more
+//   during judging), and it
 //   stops while the balance is at or below JUDGE_RESERVE, so anyone can try the
 //   app without being able to drain the key before judging.
 // - Without either variable (local development) spending is open.
@@ -12,8 +13,20 @@
 // nothing, so it is not counted, and a capped code can still reopen looks
 // that were rendered before.
 
-export const PUBLIC_DAILY_PASSES = 10;
+// Judging runs January 1 to 8, 2027 (Devpost dates). During those days the
+// public code may start more passes, so judges who use it are not stopped.
+export const PUBLIC_DAILY_PASSES_NORMAL = 10;
+export const PUBLIC_DAILY_PASSES_JUDGING = 40;
+export const JUDGING_START = "2026-12-31T22:00:00Z"; // Dec 31, 17:00 EST, when submissions close
+export const JUDGING_END = "2027-01-09T00:00:00Z";
 export const JUDGE_RESERVE = 20;
+
+export function publicDailyPasses(now: Date = new Date()): number {
+  const t = now.getTime();
+  return t >= Date.parse(JUDGING_START) && t < Date.parse(JUDGING_END)
+    ? PUBLIC_DAILY_PASSES_JUDGING
+    : PUBLIC_DAILY_PASSES_NORMAL;
+}
 
 export type Tier = "judge" | "public" | "locked" | "open";
 
@@ -58,7 +71,7 @@ const countKey = () => `passes:public:${today()}`;
 
 export async function publicPassesLeft(): Promise<number> {
   const used = Number((await (await kv()).get(countKey())) ?? 0);
-  return Math.max(0, PUBLIC_DAILY_PASSES - used);
+  return Math.max(0, publicDailyPasses() - used);
 }
 
 // null = may start a new pass; otherwise the message to show.
@@ -66,7 +79,7 @@ export async function spendBlock(tier: Tier, credits: () => Promise<number | nul
   if (tier === "locked") return "Enter the demo access code (top right) to render a new look.";
   if (tier !== "public") return null;
   if ((await publicPassesLeft()) <= 0)
-    return `Today's ${PUBLIC_DAILY_PASSES} new passes for the public code are used up. Looks rendered before still open for free, and new passes reopen at 00:00 UTC.`;
+    return `Today's ${publicDailyPasses()} new passes for the public code are used up. Looks rendered before still open for free, and new passes reopen at 00:00 UTC.`;
   const c = await credits();
   if (c !== null && c <= JUDGE_RESERVE)
     return "The public code has reached the credits kept for judging. Looks rendered before still open for free.";

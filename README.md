@@ -13,10 +13,10 @@ You photograph the clothes already in your closet once. For an upcoming occasion
 
 ## How it uses the Clothsy AI API
 
-All calls are server-side (`src/lib/tryon.ts`); the key is read only from `CLOTHSY_API_KEY`.
+All calls are server-side (`src/lib/tryon.ts`) and go through the official TypeScript SDK, [`clothsy-ai`](https://www.npmjs.com/package/clothsy-ai) 0.1.1: `images.upload`, `tryons.create` with our own Idempotency-Key, `tryons.retrieve` and `account.credits`. The key is read only from `CLOTHSY_API_KEY`.
 
 - `POST /images` — the person photo and garment photos are uploaded once and their `img_…` ids are reused for 24 h instead of re-uploading for every pass.
-- `POST /tryons` + `GET /tryons/{id}` — the server starts each pass and answers at once; the browser polls `GET /api/tryon/{id}` every 2.5 s with live progress and a 3-minute give-up, as the API guide recommends for storefronts. Server calls retry on `429`/`5xx`, honouring `Retry-After`.
+- `POST /tryons` + `GET /tryons/{id}` — the server starts each pass and answers at once; the browser polls `GET /api/tryon/{id}` every 2.5 s with live progress and a 3-minute give-up, as the API guide recommends for storefronts. The SDK retries `429`/`5xx`, honouring `Retry-After`, and its typed errors (for example `InsufficientCreditsError`) become the messages on the card.
 - **Two-pass outfit** — the top is rendered on the person, then the `resultUrl` of that pass is the `personImageUrl` of the bottom pass, so the whole outfit appears on one photo.
 - **Idempotency** — the `Idempotency-Key` is a hash of (person photo, garment photo, slot; for the bottom pass, the id of the top pass), so a retried or repeated look returns the earlier try-on instead of charging another credit, even after a server restart. Measured on the live site: a repeated look came back in 7 s with 0 credits, a new look took 36 s + 59 s and 2 credits.
 - **Order check** — after each look the browser measures the mean Lab colour of the chest before and after the bottom pass (`src/lib/colour-check.ts`). Above ΔE 8 (kept colours measure 0.2 to 0.8; a light blue shirt turning almost white measured 13.6) it also renders the look trousers first and shows the order that keeps both garments closest to their own colours.
@@ -28,14 +28,14 @@ All calls are server-side (`src/lib/tryon.ts`); the key is read only from `CLOTH
 
 https://closetcast.shotaro-takakura.workers.dev — the public site shares one prepaid 100-credit key, so new renders need an access code (`src/lib/budget.ts`):
 
-- the **public code** in the submission's testing instructions allows 10 new passes per UTC day and stops while 20 credits or fewer are left, which are kept for judging;
+- the **public code** in the submission's testing instructions allows 10 new passes per UTC day (40 during judging, December 31 22:00 UTC to January 8) and stops while 20 credits or fewer are left, which are kept for judging;
 - the **judges' code**, sent to the organisers, has no daily cap.
 
 A pass that was rendered before is returned through its Idempotency-Key for 0 credits and is never counted, so a capped code can still reopen earlier looks. The daily count and the try-on id behind each key are kept in Cloudflare KV.
 
 ## Tests
 
-`npm test` runs the unit tests with Node's built-in test runner (no extra packages): the colour maths and the order decision (`src/lib/colour-check.test.ts`) and the stylist's minimum match, distinct interview trousers and rotation (`src/lib/stylist.test.ts`).
+`npm test` runs the unit tests with Node's built-in test runner (no extra packages): the colour maths and the order decision (`src/lib/colour-check.test.ts`) and the stylist's minimum match, distinct interview trousers and rotation (`src/lib/stylist.test.ts`), and the public code's daily limit during judging (`src/lib/budget.test.ts`).
 
 ## Run
 

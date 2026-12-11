@@ -1,5 +1,5 @@
 import { connection, NextResponse } from "next/server";
-import { JUDGE_RESERVE, PUBLIC_DAILY_PASSES, publicPassesLeft, tierFor } from "@/lib/budget";
+import { JUDGE_RESERVE, publicDailyPasses, publicPassesLeft, tierFor } from "@/lib/budget";
 import { getAccount } from "@/lib/tryon";
 
 // Remaining try-on credits and what the sent access code may do, so the UI can
@@ -16,7 +16,7 @@ export async function GET(req: Request) {
     unlocked: tier !== "locked",
     tier,
     publicLeft,
-    publicDaily: PUBLIC_DAILY_PASSES,
+    publicDaily: publicDailyPasses(),
     reserve: JUDGE_RESERVE,
   });
 }

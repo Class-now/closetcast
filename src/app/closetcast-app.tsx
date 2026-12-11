@@ -476,7 +476,7 @@ export default function ClosetCastApp() {
               className="rounded-full bg-zinc-900 px-5 py-2 text-sm text-white disabled:opacity-40"
               title={consent ? "" : "Tick the consent box in step 1 first"}
             >
-              Try on all {picks.length} at once (up to {picks.length * 2} credits)
+              Try on all {picks.length} at once (2 credits a new look, 4 if the order check re-renders: up to {picks.length * 4})
             </button>
           )}
         </div>
