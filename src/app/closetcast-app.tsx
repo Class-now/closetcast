@@ -50,6 +50,13 @@ interface RenderState {
   check?: ColourCheck;
 }
 
+interface BatchRun {
+  picks: OutfitPick[];
+  person: ImageRef;
+  count: number;
+  result?: { succeeded: number; failed: number; ms: number };
+}
+
 const STORE_KEY = "closetcast:v1";
 const CODE_KEY = "closetcast:access-code";
 
@@ -101,8 +108,7 @@ export default function ClosetCastApp() {
   } | null>(null);
   const [adding, setAdding] = useState(false);
   const [code, setCode] = useState("");
-  // "Try on all": when it started and how long until every look was ready.
-  const [allRun, setAllRun] = useState<{ count: number; ms?: number } | null>(null);
+  const [allRun, setAllRun] = useState<BatchRun | null>(null);
   // The look the user chose for each occasion, after seeing the try-ons.
   const [chosen, setChosen] = useState<Record<string, string>>({});
   // Passes in flight, so two looks rendered together that need the same pass
@@ -164,8 +170,7 @@ export default function ClosetCastApp() {
       const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
       return { res, body };
     };
-    // Starting a pass is safe to repeat: the same Idempotency-Key never charges
-    // twice. So a start that could not reach the service is retried once.
+    // Retry an unreachable start once with the same Idempotency-Key.
     const transient = (r: { res: Response; body: { status?: string; id?: string; message?: string } }) =>
       r.res.status >= 500 ||
       (r.body.status === "failed" && !r.body.id && /service|reach/i.test(r.body.message ?? ""));
@@ -233,7 +238,13 @@ export default function ClosetCastApp() {
     const ok = (s: Step | undefined) => s?.status === "succeeded" && !!s.imageUrl;
     const fail = () => {
       const failed = steps.find((s) => s.status === "failed");
-      set({ status: "error", steps, totalMs: Date.now() - started, error: failed?.message });
+      set({
+        status: "error",
+        steps,
+        totalMs: Date.now() - started,
+        error: failed?.message ?? "The try-on did not return an image.",
+      });
+      return false;
     };
     try {
       const top = await sharedPass("top", person, p.top, onProgress, "Top pass");
@@ -262,20 +273,25 @@ export default function ClosetCastApp() {
         }
       }
       set({ status: "done", steps, totalMs: Date.now() - started, finalUrl, check });
-      refreshAccount(code);
+      return true;
     } catch (e) {
       set({ status: "error", steps, error: (e as Error).message });
+      return false;
+    } finally {
+      refreshAccount(code);
     }
   }
 
-  // All looks start at once and render in parallel; the time until the last
-  // one is ready is shown above the cards.
+  // Count the outcomes from this run, including failures already shown by the cards.
   async function renderAll() {
     const todo = picks.filter((p) => renders[outfitKey(p)]?.status !== "done");
+    const run = { picks, person, count: todo.length };
     const started = Date.now();
-    setAllRun({ count: todo.length });
-    await Promise.all(todo.map((p) => render(p)));
-    setAllRun({ count: todo.length, ms: Date.now() - started });
+    setAllRun(run);
+    const outcomes = await Promise.all(todo.map((p) => render(p)));
+    const succeeded = outcomes.filter(Boolean).length;
+    const result = { succeeded, failed: todo.length - succeeded, ms: Date.now() - started };
+    setAllRun((current) => current === run ? { ...run, result } : current);
   }
 
   const occasionLabel = OCCASIONS.find((o) => o.id === occasion)?.label ?? "";
@@ -296,6 +312,8 @@ export default function ClosetCastApp() {
   const bottoms = wardrobe.filter((g) => g.slot === "bottom");
   const combos = tops.length * bottoms.length;
   const anyRunning = Object.values(renders).some((r) => r.status === "running");
+  const canRunBatch = picks.some((p) => renders[outfitKey(p)]?.status !== "done");
+  const batch = allRun?.picks === picks && allRun.person === person ? allRun : null;
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-8">
@@ -471,7 +489,7 @@ export default function ClosetCastApp() {
           <h2 className="text-lg font-semibold">4. Compare three looks</h2>
           {picks.length > 0 && (
             <button
-              disabled={!consent || anyRunning}
+              disabled={!consent || anyRunning || !canRunBatch}
               onClick={renderAll}
               className="rounded-full bg-zinc-900 px-5 py-2 text-sm text-white disabled:opacity-40"
               title={consent ? "" : "Tick the consent box in step 1 first"}
@@ -480,11 +498,19 @@ export default function ClosetCastApp() {
             </button>
           )}
         </div>
-        {allRun && (
-          <p className="mb-3 text-sm text-zinc-700">
-            {allRun.ms === undefined
-              ? `Rendering ${allRun.count} looks in parallel…`
-              : `All ${allRun.count} looks ready in ${(allRun.ms / 1000).toFixed(1)} s (rendered in parallel).`}
+        {picks.length > 0 && (
+          <p className="mb-3 text-sm text-zinc-600">
+            Reuse costs 0 credits while results are valid (up to 24 hours). After expiry, a new render costs
+            2 credits, or up to 4 if the order check re-renders it.
+          </p>
+        )}
+        {batch && (
+          <p role="status" className="mb-3 text-sm text-zinc-700">
+            {!batch.result
+              ? `Rendering ${batch.count} in parallel…`
+              : batch.result.failed === 0
+                ? `All ${picks.length} looks ready in ${(batch.result.ms / 1000).toFixed(1)} s. This run: ${batch.result.succeeded} succeeded, 0 failed.`
+                : `Batch finished in ${(batch.result.ms / 1000).toFixed(1)} s: ${batch.result.succeeded} succeeded, ${batch.result.failed} failed. Use “Retry” on any failed card.`}
           </p>
         )}
         {picks.length === 0 && (
@@ -566,9 +592,9 @@ export default function ClosetCastApp() {
                       <div key={s.label}>
                         {s.label}: {(s.latencyMs / 1000).toFixed(1)} s
                         {s.shared
-                          ? " (shared with another look, no new credit)"
+                          ? " (shared with another look, no extra credit)"
                           : s.reused
-                            ? " (same look as before, no new credit)"
+                            ? " (reused while valid, 0 credits)"
                             : " (new render)"}
                       </div>
                     ))}
@@ -587,7 +613,7 @@ export default function ClosetCastApp() {
                     onClick={() => render(p)}
                     className="flex-1 rounded-full border border-zinc-900 px-3 py-1.5 text-sm disabled:opacity-40"
                   >
-                    {r.status === "done" ? "Render again" : "Try it on"}
+                    {r.status === "done" ? "Render again" : r.status === "error" ? "Retry" : "Try it on"}
                   </button>
                   {r.status === "done" && (
                     <button
@@ -620,23 +646,21 @@ export default function ClosetCastApp() {
 }
 
 function ColourCheckNote({ check }: { check: ColourCheck }) {
+  const chest = `chest ΔE ${check.topFirst} (top first)`;
   if (check.bottomFirst === undefined)
-    return check.topFirst > VISIBLE_SHIFT ? (
+    return needsReorder(check.topFirst) ? (
       <p className="mt-1 text-amber-700">
-        Order check: the top shifted by ΔE {check.topFirst} in this order; press &quot;Render again&quot; to try trousers first.
+        Order check: {chest}, above {VISIBLE_SHIFT}. Trousers-first check incomplete. Press &quot;Render again&quot; to retry.
       </p>
     ) : (
-      <p className="mt-1 text-green-700">Colour check passed: the top kept its colour (ΔE {check.topFirst}).</p>
+      <p className="mt-1 text-green-700">Colour check: {chest}, within {VISIBLE_SHIFT}.</p>
     );
-  return check.used === "bottom-first" ? (
-    <p className={`mt-1 ${check.bottomFirst <= VISIBLE_SHIFT ? "text-green-700" : "text-amber-700"}`}>
-      Order check: re-rendered trousers first, so both garments keep their colours (ΔE {check.bottomFirst}, top first was{" "}
-      {check.topFirst}).
-    </p>
-  ) : (
-    <p className="mt-1 text-amber-700">
-      Order check: both orders tried (top first ΔE {check.topFirst}, trousers first ΔE {check.bottomFirst}); the closer one is
-      shown.
+  const bothAbove = needsReorder(check.topFirst) && needsReorder(check.bottomFirst);
+  const shown = check.used === "bottom-first" ? "Trousers-first" : "Top-first";
+  return (
+    <p className={`mt-1 ${bothAbove ? "text-amber-700" : "text-green-700"}`}>
+      Order check: {chest}, thigh ΔE {check.bottomFirst} (trousers first). {shown} preview shown.
+      {bothAbove && ` Both measured shifts exceeded ΔE ${VISIBLE_SHIFT}.`}
     </p>
   );
 }

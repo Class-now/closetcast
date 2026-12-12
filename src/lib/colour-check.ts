@@ -6,8 +6,8 @@
 // region of the garment that was placed first, before and after the second
 // pass, and reports the colour difference (CIE76 ΔE in Lab). When the first
 // garment shifted visibly, the look is rendered in the other order, measured
-// again, and the render that keeps both garments closest to their own colours
-// is shown.
+// again, and the order with the smaller measured shift is shown. The two
+// measurements sample different regions: chest (top first), thighs (bottom first).
 //
 // The maths below is pure (no DOM) so it is unit-tested in colour-check.test.ts;
 // only meanLab() touches the browser.

@@ -11,7 +11,7 @@
 //
 // A pass that Clothsy returns for an Idempotency-Key it has seen before costs
 // nothing, so it is not counted, and a capped code can still reopen looks
-// that were rendered before.
+// while their results are still valid.
 
 // Judging runs January 1 to 8, 2027 (Devpost dates). During those days the
 // public code may start more passes, so judges who use it are not stopped.
@@ -79,10 +79,10 @@ export async function spendBlock(tier: Tier, credits: () => Promise<number | nul
   if (tier === "locked") return "Enter the demo access code (top right) to render a new look.";
   if (tier !== "public") return null;
   if ((await publicPassesLeft()) <= 0)
-    return `Today's ${publicDailyPasses()} new passes for the public code are used up. Looks rendered before still open for free, and new passes reopen at 00:00 UTC.`;
+    return `Today's ${publicDailyPasses()} new passes for the public code are used up. Valid earlier results still open for free. New passes reopen at 00:00 UTC.`;
   const c = await credits();
   if (c !== null && c <= JUDGE_RESERVE)
-    return "The public code has reached the credits kept for judging. Looks rendered before still open for free.";
+    return "The public code has reached the credits kept for judging. Valid earlier results still open for free.";
   return null;
 }
 

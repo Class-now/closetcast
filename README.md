@@ -9,7 +9,7 @@ You photograph the clothes already in your closet once. For an upcoming occasion
 1. **Your photo** — a full-length photo of an adult, in the shoes you plan to wear (a try-on changes the top and the bottom and keeps the shoes), with an explicit consent checkbox. Nothing is rendered until it is ticked. Without a photo, a synthetic demo model is used: the same young man in leather shoes for dressier occasions and in casual boots for casual ones.
 2. **Your closet** — add garments from your phone (photo, name, top/bottom, colour family, dress level, warmth). The closet is stored in your browser only. Photos are shrunk to about 1600 px JPEG before upload, as the API guide recommends.
 3. **Occasion and weather** — the stylist scores every top × bottom combination for dress level, colour harmony, season and how recently each piece was worn, explains each pick, and keeps the three looks visibly different: it first looks for three picks that share no top and no bottom, and only repeats a piece when the closet is too small. A combination below a 70% match is never shown, so a closet that cannot dress an occasion well gets fewer looks instead of weak ones. With the 12-piece demo closet (5 tops × 7 bottoms = 35 outfits), the job-interview picks use three different trousers at 93%, 93% and 89%.
-4. **Compare three looks** — "Try on all 3" renders the looks in parallel and shows the time until the last one is ready; a pass two looks need (same photo, same top) is run once and shared. Each card shows the latency of each pass, the colour check, an on-screen "AI-generated preview" label, and a link to the original image file (which keeps Clothsy AI's XMP AI label). "Choose" records the look you picked after seeing them on you, and says so when it is not the top match; "I wore this" feeds back into the rotation.
+4. **Compare three looks** — "Try on all 3" renders the looks in parallel and reports elapsed time, successes and failures. Use "Retry" on a failed card. Two looks needing the same pass share it. Each finished card shows the time of each pass, the colour check, an on-screen "AI-generated preview" label and a link to the original image with Clothsy AI's XMP label. "Choose" records the look you picked after seeing the try-ons. "I wore this" feeds back into the rotation.
 
 ## How it uses the Clothsy AI API
 
@@ -18,8 +18,8 @@ All calls are server-side (`src/lib/tryon.ts`) and go through the official TypeS
 - `POST /images` — the person photo and garment photos are uploaded once and their `img_…` ids are reused for 24 h instead of re-uploading for every pass.
 - `POST /tryons` + `GET /tryons/{id}` — the server starts each pass and answers at once; the browser polls `GET /api/tryon/{id}` every 2.5 s with live progress and a 3-minute give-up, as the API guide recommends for storefronts. The SDK retries `429`/`5xx`, honouring `Retry-After`, and its typed errors (for example `InsufficientCreditsError`) become the messages on the card.
 - **Two-pass outfit** — the top is rendered on the person, then the `resultUrl` of that pass is the `personImageUrl` of the bottom pass, so the whole outfit appears on one photo.
-- **Idempotency** — the `Idempotency-Key` is a hash of (person photo, garment photo, slot; for the bottom pass, the id of the top pass), so a retried or repeated look returns the earlier try-on instead of charging another credit, even after a server restart. Measured on the live site: a repeated look came back in 7 s with 0 credits, a new look took 36 s + 59 s and 2 credits.
-- **Order check** — after each look the browser measures the mean Lab colour of the chest before and after the bottom pass (`src/lib/colour-check.ts`). Above ΔE 8 (kept colours measure 0.2 to 0.8; a light blue shirt turning almost white measured 13.6) it also renders the look trousers first and shows the order that keeps both garments closest to their own colours.
+- **Idempotency** — the `Idempotency-Key` hashes the person photo, garment photo and slot. A chained pass includes the previous pass ID. A repeated pass can reuse a valid result for 0 credits. Results last up to 24 hours. After expiry a fresh look costs 2 credits, or up to 4 with the order check.
+- **Order check** — the browser measures the chest before and after the trousers pass (`src/lib/colour-check.ts`). Above ΔE 8 it renders trousers first and measures the thighs before and after the top pass. The card reports both measured shifts, which preview it shows, and whether both exceed the threshold. In the interview example the chest shifted by ΔE 13.6 top first and the thighs shifted by ΔE 0.4 trousers first.
 - `title` — each garment's name is sent so the engine knows what kind of garment it is placing.
 - `GET /account` — remaining credits are shown in the header.
 - **AI content label** — every result is labelled on screen, the API's own XMP label is preserved by linking to the original file, and failures show the API's refund message.
@@ -31,7 +31,7 @@ https://closetcast.shotaro-takakura.workers.dev — the public site shares one p
 - the **public code** in the submission's testing instructions allows 10 new passes per UTC day (40 during judging, December 31 22:00 UTC to January 8) and stops while 20 credits or fewer are left, which are kept for judging;
 - the **judges' code**, sent to the organisers, has no daily cap.
 
-A pass that was rendered before is returned through its Idempotency-Key for 0 credits and is never counted, so a capped code can still reopen earlier looks. The daily count and the try-on id behind each key are kept in Cloudflare KV.
+A capped code can still reopen valid results for 0 credits. The daily count and the try-on ID behind each key are kept in Cloudflare KV.
 
 ## Tests
 
