@@ -135,6 +135,18 @@ function friendly(e: unknown): string {
   return "Could not reach the try-on service.";
 }
 
+async function hasValidResult(job: SdkTryOn): Promise<boolean> {
+  if (job.status !== "success" || !job.resultUrl) return false;
+  const response = await fetch(job.resultUrl, { method: "HEAD", cache: "no-store" });
+  if (response.ok && response.headers.get("content-type")?.startsWith("image/")) return true;
+  if ([400, 403, 404, 410].includes(response.status)) return false;
+  throw new Error(`Could not check the try-on result (HTTP ${response.status}).`);
+}
+
+function renewedKey(baseKey: string, previousId: string): string {
+  return `cc_${sha256(`${baseKey}|${previousId}`)}`;
+}
+
 export function createClothsyProvider(key: string): TryOnProvider {
   const clothsy = client(key);
   return {
@@ -142,38 +154,48 @@ export function createClothsyProvider(key: string): TryOnProvider {
     async start(req) {
       const personFp =
         "url" in req.person ? `tryon:${req.person.fromTryOnId}` : `img:${sha256(req.person.image.bytes)}`;
-      // Same person + garment + slot -> same Idempotency-Key -> Clothsy returns
-      // the earlier try-on instead of charging again.
-      const idemKey = `cc_${sha256(`${personFp}|${sha256(req.garment.bytes)}|${req.slot}`).slice(0, 64)}`;
+      const baseKey = `cc_${sha256(`${personFp}|${sha256(req.garment.bytes)}|${req.slot}`)}`;
       try {
+        const known = req.tier === "locked" ? null : await knownTryOn(baseKey);
+        if (known) {
+          try {
+            const earlier = await clothsy.tryons.retrieve(known);
+            if (earlier.status === "pending" || await hasValidResult(earlier)) return toJob(earlier, true);
+          } catch (e) {
+            if (!(e instanceof ClothsyError) || e.status !== 404) throw e;
+          }
+        }
         const blocked = await spendBlock(req.tier, async () => (await getAccount())?.credits ?? null);
         if (blocked) {
-          // A code that may not start new passes can still reopen a look that
-          // was rendered before: reading a try-on is free.
-          const known = await knownTryOn(idemKey);
-          if (known) {
-            const earlier = await clothsy.tryons.retrieve(known);
-            if (earlier.status === "success") return toJob(earlier, true);
-          }
           return { id: "", status: "failed", message: blocked, provider: "clothsy", reused: false };
         }
 
         const garment = { imageId: await uploadImage(clothsy, req.garment) };
         const person =
           "url" in req.person ? { url: req.person.url } : { imageId: await uploadImage(clothsy, req.person.image) };
-        const created = await clothsy.tryons.create({
-          person,
-          garment,
-          title: req.garmentTitle.slice(0, 120),
-          consent: true,
-          idempotencyKey: idemKey,
-        });
-        // POST /tryons always answers `pending`, even when the Idempotency-Key
-        // returned an earlier try-on. One free read tells them apart: a try-on
-        // that is already finished right after it was "created" is the earlier one.
-        const now = await clothsy.tryons.retrieve(created.id);
+        const startWith = async (idempotencyKey: string) => {
+          const created = await clothsy.tryons.create({
+            person,
+            garment,
+            title: req.garmentTitle.slice(0, 120),
+            consent: true,
+            idempotencyKey,
+          });
+          return clothsy.tryons.retrieve(created.id);
+        };
+        // Provider keys keep returning the same job. Derive the next key from
+        // its predecessor so concurrent retries agree on the same paid pass.
+        let now = await startWith(known ? renewedKey(baseKey, known) : baseKey);
+        // Old cache records can be missing. If Clothsy replayed an expired
+        // success, renew it without counting that stale replay as a new pass.
+        if (now.status === "success" && !await hasValidResult(now)) {
+          now = await startWith(renewedKey(baseKey, now.id));
+          if (now.status === "success" && !await hasValidResult(now)) {
+            throw new Error("The renewed try-on result is unavailable.");
+          }
+        }
         const reused = now.status !== "pending";
-        await rememberTryOn(idemKey, created.id);
+        await rememberTryOn(baseKey, now.id);
         if (!reused) await recordNewPass(req.tier);
         return toJob(now, reused);
       } catch (e) {

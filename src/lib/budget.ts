@@ -93,9 +93,10 @@ export async function recordNewPass(tier: Tier): Promise<void> {
   await store.put(countKey(), String(used + 1), { expirationTtl: 3 * 24 * 3600 });
 }
 
-// Remember which try-on an Idempotency-Key produced (results live 24 h).
+// Keep the latest job ID as the seed for a new key after expiry or failure.
+// This stores the ID only. Clothsy still expires the actual result URL.
 export async function rememberTryOn(idemKey: string, id: string): Promise<void> {
-  await (await kv()).put(`idem:${idemKey}`, id, { expirationTtl: 24 * 3600 });
+  await (await kv()).put(`idem:${idemKey}`, id);
 }
 
 export async function knownTryOn(idemKey: string): Promise<string | null> {
